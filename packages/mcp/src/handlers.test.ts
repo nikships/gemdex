@@ -367,7 +367,7 @@ test('save_memory renders the ⚠ similar-memories advisory block when the backe
     assert.match(result.content[0].text, /id: new-1/);
     assert.match(result.content[0].text, /⚠ similar existing memories already stored:/);
     assert.match(result.content[0].text, /"Notarization workflow" \(id existing-1, updated 3w ago, 0\.94 similar\)/);
-    assert.match(result.content[0].text, /update_memory the existing id/);
+    assert.match(result.content[0].text, /Inspect with get_memory;.*update_memory on the existing id/);
     cleanup();
 });
 

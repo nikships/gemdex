@@ -190,12 +190,10 @@ def format_similar_block(similar: list[dict[str, Any]], now: int | None = None) 
             f"  {index + 1}. \"{ref.get('title')}\" (id {ref.get('id')}, "
             f"updated {age}, {similarity:.2f} similar)"
         )
-    lines.extend(
-        [
-            "If the new memory revises or duplicates one of these, consolidate: keep ONE",
-            "canonical memory — update_memory the existing id with the merged content (or",
-            "confirm with the user which should win). Avoid leaving both.",
-        ]
+    lines.append(
+        "Inspect with get_memory; if this duplicates or revises one, consolidate with "
+        "update_memory on the existing id (or confirm with the user which should win) "
+        "instead of leaving both."
     )
     return "\n".join(lines)
 

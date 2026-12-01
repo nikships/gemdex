@@ -56,7 +56,7 @@ jobs:
 
   desktop-app:
     name: Desktop app (native SwiftUI · macOS)
-    runs-on: macos-14 # Apple Silicon (arm64)
+    runs-on: macos-latest # Apple Silicon (arm64)
     steps:
       - name: Checkout
         uses: actions/checkout@v4

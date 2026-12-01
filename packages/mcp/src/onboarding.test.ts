@@ -30,8 +30,17 @@ test('fresh stdio connection discovers all seven tools, each explains setup, and
     const client = new Client({ name: 'fresh-claude-code', version: '1' });
     try {
         await client.connect(transport);
+        const instructions = client.getInstructions() ?? '';
+        assert.match(instructions, /recall/);
+        assert.match(instructions, /save_memory/);
+        assert.match(instructions, /update_memory/);
+        assert.match(instructions, /report_outcome/);
+        assert.match(instructions, /local file `path`/);
         const { tools } = await client.listTools();
         assert.deepEqual(tools.map((tool) => tool.name), [...MCP_TOOL_NAMES]);
+        for (const tool of tools) {
+            assert.ok(tool.description && tool.description === tool.description.trim(), `${tool.name} description has leading/trailing whitespace`);
+        }
         for (const name of MCP_TOOL_NAMES) {
             const result = await client.callTool({ name, arguments: {} });
             assert.equal(result.isError, true);

@@ -213,9 +213,7 @@ function formatSimilarBlock(similar: SimilarMemoryRef[], now: number = Date.now(
         lines.push(`  ${i + 1}. "${ref.title}" (id ${ref.id}, updated ${age}, ${ref.similarity.toFixed(2)} similar)`);
     });
     lines.push(
-        'If the new memory revises or duplicates one of these, consolidate: keep ONE',
-        'canonical memory — update_memory the existing id with the merged content (or',
-        'confirm with the user which should win). Avoid leaving both.',
+        'Inspect with get_memory; if this duplicates or revises one, consolidate with update_memory on the existing id (or confirm with the user which should win) instead of leaving both.',
     );
     return lines.join('\n');
 }

@@ -78,8 +78,22 @@ async def test_attachments_field_documents_the_host_local_constraint(client: Cli
     async with client:
         schemas = {tool.name: tool.input_schema for tool in await client.list_tools()}
     description = schemas["save_memory"]["properties"]["attachments"]["description"]
-    assert "'path' is NOT supported over this HTTP transport" in description
+    assert "'path' is not supported over this HTTP transport" in description
     assert "inline base64 'data'" in description
+    update_desc = schemas["update_memory"]["properties"]["attachments"]["description"]
+    assert "'path' is not supported over this HTTP transport" in update_desc
+    assert "pass [] to clear" in update_desc
+
+
+async def test_server_exposes_clean_instructions_and_trimmed_descriptions(client: Client) -> None:
+    async with client:
+        instructions = client.instructions or ""
+        assert "recall" in instructions
+        assert "save_memory" in instructions
+        assert "web manager" in instructions
+        assert "desktop app" not in instructions
+        for tool in await client.list_tools():
+            assert tool.description and tool.description == tool.description.strip()
 
 
 async def test_lifespan_closes_an_owned_byoi_client() -> None:

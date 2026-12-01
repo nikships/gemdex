@@ -18,7 +18,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import Field
 
 from .byoi import ByoiClient, ByoiError
-from .descriptions import ATTACHMENTS_FIELD
+from .descriptions import ATTACHMENTS_FIELD, UPDATE_ATTACHMENTS_FIELD
 from .formatting import (
     DEFAULT_READ_ATTACHMENT_MAX_CHARS,
     apply_content_edits,
@@ -40,6 +40,9 @@ RECALL_FIXED_LIMIT = 10
 RECALL_OVERFETCH_CAP = 100
 
 AttachmentList = Annotated[list[dict[str, Any]] | None, Field(default=None, description=ATTACHMENTS_FIELD)]
+UpdateAttachmentList = Annotated[
+    list[dict[str, Any]] | None, Field(default=None, description=UPDATE_ATTACHMENTS_FIELD)
+]
 
 
 def _validate_attachments(attachments: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
@@ -116,14 +119,17 @@ class GemdexTools:
             Field(
                 default=None,
                 description=(
-                    "The memory content. A one-line fact or a long playbook — anything. "
-                    "Recommended; optional only when attachments are provided."
+                    "Memory text, from a one-line fact to a full runbook. "
+                    "Optional only when 'attachments' is provided."
                 ),
             ),
         ] = None,
         title: Annotated[
             str | None,
-            Field(default=None, description="Optional human-readable name. Auto-derived from content if omitted."),
+            Field(
+                default=None,
+                description="Short human-readable title, e.g. 'macOS notarization flags'. Auto-derived from 'content' if omitted.",
+            ),
         ] = None,
         attachments: AttachmentList = None,
     ) -> str:
@@ -151,7 +157,7 @@ class GemdexTools:
         self,
         query: Annotated[
             str,
-            Field(description="Natural-language description of what to recall."),
+            Field(description="Natural-language search query, e.g. 'deploy script staging host'."),
         ],
     ) -> str:
         text = (query or "").strip()
@@ -202,7 +208,7 @@ class GemdexTools:
         self,
         id: Annotated[
             str,
-            Field(description="The id of the memory to open (from recall or save_memory)."),
+            Field(description="Memory ID from 'recall' or 'save_memory', e.g. 'mem-abc123'."),
         ],
     ) -> str:
         memory_id = (id or "").strip()
@@ -258,16 +264,13 @@ class GemdexTools:
     async def update_memory(
         self,
         id: Annotated[
-            str, Field(description="The id of the memory to revise (from save_memory, recall, or get_memory).")
+            str, Field(description="Memory ID to revise (from 'save_memory', 'recall', or 'get_memory').")
         ],
         content: Annotated[
             str | None,
             Field(
                 default=None,
-                description=(
-                    "Full replacement text. Omit to keep the existing text. Mutually exclusive with "
-                    "'edits'; prefer 'edits' for large memories."
-                ),
+                description="Full replacement text. Omit to keep existing text. Mutually exclusive with 'edits'.",
             ),
         ] = None,
         edits: Annotated[
@@ -275,17 +278,17 @@ class GemdexTools:
             Field(
                 default=None,
                 description=(
-                    "Targeted find-and-replace edits applied to the current content — the preferred way "
-                    "to change part of a large memory without resending the whole note. Each item is "
-                    "{ oldText, newText, replaceAll? }, applied in order. Mutually exclusive with 'content'."
+                    "Ordered literal find-and-replace edits applied to current content. Preferred for "
+                    "partial updates to large memories. Each item is { oldText, newText, replaceAll? } "
+                    "(literal match; unique unless replaceAll is true). Mutually exclusive with 'content'."
                 ),
             ),
         ] = None,
         title: Annotated[
             str | None,
-            Field(default=None, description="Optional new title. Omit to keep the existing title."),
+            Field(default=None, description="New title. Omit to keep the existing title."),
         ] = None,
-        attachments: AttachmentList = None,
+        attachments: UpdateAttachmentList = None,
     ) -> str:
         if not id.strip():
             raise ToolError("Error: 'id' is required.")
@@ -328,14 +331,14 @@ class GemdexTools:
         self,
         id: Annotated[
             str,
-            Field(description="The id of the memory you acted on (from a prior get_memory or save_memory result)."),
+            Field(description="Memory ID you acted on (from 'get_memory' or 'save_memory')."),
         ],
         outcome: Annotated[
             Literal["worked", "failed", "stale"],
             Field(
                 description=(
-                    "'worked' — followed it and it was correct. 'failed' — its information was wrong or "
-                    "broken. 'stale' — clearly outdated (e.g. rotated credentials, moved paths)."
+                    "'worked': accurate and helped; 'failed': wrong or caused an error; "
+                    "'stale': outdated (e.g. rotated credentials or moved paths)."
                 )
             ),
         ],
@@ -344,8 +347,8 @@ class GemdexTools:
             Field(
                 default=None,
                 description=(
-                    "Optional one-line note on what happened (e.g. \"notarytool flags changed; --wait no "
-                    'longer accepts --timeout"). Capped at 500 characters.'
+                    "Optional one-line explanation, e.g. 'notarytool no longer accepts --timeout'. "
+                    "Capped at 500 characters."
                 ),
             ),
         ] = None,
@@ -375,15 +378,15 @@ class GemdexTools:
     async def read_attachment(
         self,
         memory_id: Annotated[
-            str, Field(description="Id of the parent memory (from save_memory, recall, or get_memory).")
+            str, Field(description="Parent memory ID (from 'get_memory', 'recall', or 'save_memory').")
         ],
         attachment_id: Annotated[
             str | None,
             Field(
                 default=None,
                 description=(
-                    "Optional attachment id. Omit when the memory has a single attachment or a single "
-                    "Full transcript file attachment."
+                    "Attachment ID from 'get_memory'. Omit when the memory has one attachment or one "
+                    "'file'/transcript attachment."
                 ),
             ),
         ] = None,
@@ -392,8 +395,8 @@ class GemdexTools:
             Field(
                 default=DEFAULT_READ_ATTACHMENT_MAX_CHARS,
                 description=(
-                    "Max characters of text/base64 to return (default 1500000). Truncates with an "
-                    "overflow note when exceeded."
+                    "Max UTF-8 or base64 characters to return. Default: 1500000; truncates with a "
+                    "notice showing how many characters remain."
                 ),
                 gt=0,
             ),
