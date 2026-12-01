@@ -32,20 +32,33 @@ from .tools import GemdexTools
 
 SERVER_NAME = "gemdex"
 
-INSTRUCTIONS = """
-Gemdex is a global, persistent memory layer for AI coding agents. Save durable
-knowledge once and recall it across every repo, session, and machine.
-
-Use `recall` proactively for a cheap title index before solving a problem or
-asking the user something they may have already told you. Open a relevant hit
-with `get_memory`. `save_memory` the moment you learn something reusable.
-`report_outcome` after acting on a fetched memory. Attachments must be inline
-base64 over this transport — local file paths refer to a different machine.
-"""
+INSTRUCTIONS = "\n\n".join(
+    [
+        "Gemdex is the user's persistent global memory store, shared across repos, sessions, and machines.",
+        (
+            "Workflow:\n"
+            "- Call `recall` proactively before debugging, configuring tools, making convention decisions, "
+            "or asking the user for details they may have shared before. It returns a title index only; "
+            "call `get_memory` to read relevant hits.\n"
+            "- Call `save_memory` proactively when you learn durable, cross-session facts (root causes, "
+            "conventions, setup/deploy steps, user-shared paths or credentials, non-obvious gotchas). "
+            "Skip one-off task notes and facts easily read from the current workspace.\n"
+            "- Call `update_memory` to fix outdated memories in place or consolidate duplicates flagged "
+            "by `save_memory`. Deletion is not exposed over this HTTP transport; delete memories in the "
+            "Gemdex web manager.\n"
+            "- Call `report_outcome` once after acting on a memory opened with `get_memory` when the "
+            "outcome is clear (`worked`, `failed`, or `stale`)."
+        ),
+        (
+            "Attachments: send inline base64 `data` with `mimeType` only. Local file `path` values are "
+            "rejected over HTTP because they would resolve on the server host instead of your machine."
+        ),
+    ]
+)
 
 #: Tool registration order matches the frozen tuple in
 #: `packages/mcp/src/tool-names.ts`. There is deliberately NO delete tool:
-#: deletion is a human action in the desktop app.
+#: deletion is a human action in the web manager.
 _TOOL_DESCRIPTIONS = {
     "save_memory": SAVE_MEMORY,
     "recall": RECALL,

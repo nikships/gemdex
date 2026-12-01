@@ -29,205 +29,123 @@ import { runCli } from "./cli.js";
 import { ClientConfigStore } from "./cli-config.js";
 import { SETUP_GUIDANCE } from "./onboarding.js";
 
-const SAVE_MEMORY_DESCRIPTION = `
-Persist a new memory to the user's global, durable memory layer.
+const SERVER_INSTRUCTIONS = [
+    'Gemdex is the user\'s persistent global memory store, shared across repos and sessions.',
+    'Workflow:\n' +
+    '- Call `recall` proactively before debugging, configuring tools, making convention decisions, or asking the user for details they may have shared before. It returns a title index only; call `get_memory` to read relevant hits.\n' +
+    '- Call `save_memory` proactively when you learn durable, cross-session facts (root causes, conventions, setup/deploy steps, user-shared paths or credentials, non-obvious gotchas). Skip one-off task notes and facts easily read from the current workspace.\n' +
+    '- Call `update_memory` to fix outdated memories in place or consolidate duplicates flagged by `save_memory`. Prefer `update_memory` over `delete_memory`; confirm with the user before deleting when intent is unclear.\n' +
+    '- Call `report_outcome` once after acting on a memory opened with `get_memory` when the outcome is clear (`worked`, `failed`, or `stale`).',
+    'Attachments: pass a local file `path` rather than inline base64 `data`. Images, audio, and video are searchable; text/JSON/JSONL files are stored without search indexing; PDFs are not supported.',
+].join('\n\n');
 
-🎯 **When to use**: proactively, as you work — you do NOT need the user to ask.
-Save durable, reusable knowledge the moment you learn it: hard-won fixes and
-root causes, project conventions and architecture decisions, setup/build/deploy
-steps, credentials and paths the user shares, gotchas, and the rationale behind
-choices. If it's likely to matter in a future session or repo, store it now
-without waiting for permission. Explicit user requests ("remember that…", "save
-this") are just one trigger among many. Keep memories to durable, reusable facts
-— skip one-off trivia and anything easily re-derived from the current context.
+const SAVE_MEMORY_DESCRIPTION = [
+    'Save a new memory to the user\'s global store, searchable across every repo and session. Call proactively as you work without waiting to be asked, or when the user asks to remember something.',
+    'Save durable, reusable knowledge: hard-won fixes and root causes, project conventions, architecture decisions, setup/build/deploy steps, user-shared paths or credentials, and non-obvious gotchas. Skip one-off task notes and facts easily derived from the current workspace.',
+    'Provide `content`, at least one attachment, or both. Images, audio, and video attachments are indexed from their bytes; text/JSON/JSONL attachments are stored without indexing, so put searchable facts in `content`. Add a `caption` on audio files to improve keyword recall. PDFs are not supported. Every attachment can be read later with `read_attachment`.',
+    'Returns the new memory `id`. If the result includes a "⚠ similar existing memories already stored" block, inspect the listed IDs with `get_memory` and consolidate with `update_memory` (or confirm with the user which should win) instead of leaving duplicates.',
+].join('\n\n');
 
-Behavior: the content is chunked, embedded on-device (EmbeddingGemma 2 via MLX), and
-stored globally (searchable from every repo and session). Returns the new
-memory id.
+const RECALL_DESCRIPTION = [
+    'Search the user\'s global memory store by natural-language query, example media files, or both, returning up to 10 ranked hits as titles and IDs only (never full bodies).',
+    'Call proactively at the start of a task, before debugging, configuring tools or environments, making convention decisions, or asking the user for information they may have shared before. Checking is cheap, and returning no relevant hits is normal.',
+    'Pass `attachments` (image, audio, or video via local `path`) with or without `query` to match a file against stored text and media. Text files are not accepted as query attachments.',
+    'Results include a track-record line when prior outcome stats exist. Call `get_memory` with a hit\'s `id` only for titles that look relevant to the current task.',
+].join('\n\n');
 
-Optionally pass \`attachments\`: images (.png .jpg .webp .gif), audio (.wav
-.mp3 .m4a .flac .aac .aiff, up to 5 min) and video (.mp4 .mov .m4v .webm) are
-embedded on-device from their bytes, so the memory is findable by what the
-file shows or says. Text files (.txt, .json, .jsonl) are stored but not
-searched — put anything about them that should be findable in \`content\`. A
-\`caption\` per file is optional; it adds keyword matching and helps for audio,
-whose content-only matching is weaker. Every attachment is readable later with
-\`read_attachment\`. Each attachment is either a local file \`path\`
-(preferred — the server reads the bytes, so you don't emit base64) or inline
-base64 \`data\`. PDFs are not supported. Either \`content\` or at least one
-attachment is required.
+const GET_MEMORY_DESCRIPTION = [
+    'Load the full content and metadata of one memory by `id`. This is the only tool that returns a memory\'s body.',
+    'Call after `recall` returns a relevant title, or when you already have an `id` from `save_memory` or a similar-memory notice. Open only memories you intend to use; each call records a recall in the outcome ledger.',
+    'Returns title, `id`, relative age, optional track record, attachment metadata (IDs, kinds, captions), and full content. Follow up with `read_attachment` to inspect attachments, `report_outcome` after acting on the memory, or `update_memory` if it is outdated.',
+].join('\n\n');
 
-If the response includes a "⚠ similar existing memories already stored" block,
-the store found near-duplicate/conflicting memories already there — read it and
-consolidate with \`update_memory\` (or confirm with the user which should win)
-rather than leaving both.
-`;
+const UPDATE_MEMORY_DESCRIPTION = [
+    'Revise an existing memory in place by `id`. Call proactively whenever a stored memory is outdated, inaccurate, or duplicated, or to consolidate candidates flagged by `save_memory`.',
+    'Choose either `edits` (preferred for partial changes to large memories) or `content` (full replacement for small notes or rewrites); they are mutually exclusive. Omitted fields stay unchanged: omit `content`/`edits` to keep existing text, omit `title` to keep the title, and omit `attachments` to keep existing files. Passing `attachments` replaces all existing attachments; pass `attachments: []` to clear them.',
+    'To create a new memory, use `save_memory`. To remove a memory permanently, use `delete_memory`.',
+].join('\n\n');
 
-const RECALL_DESCRIPTION = `
-Search the user's global memory layer by natural-language query and/or example
-media files, and return a cheap ranked title index (never full bodies).
+const REPORT_OUTCOME_DESCRIPTION = [
+    'Record whether acting on a recalled memory succeeded, failed, or proved stale so future recalls reflect its track record.',
+    'Call proactively once per memory you actually acted on via `get_memory`, as soon as the outcome is clear. Skip memories you only saw in `recall` titles without using. If the memory failed or was stale and you know the fix, also revise it with `update_memory`.',
+    'Stored in the local per-client outcome ledger (does not edit the memory text) and shown as a track-record line on future `recall` and `get_memory` results.',
+].join('\n\n');
 
-🎯 **When to use**: proactively and by default — make checking memory a reflex,
-not something you wait to be told to do. Recall at the start of a task, before
-solving a problem, before setting up a tool or environment, before making a
-design/convention decision, and before asking the user for information they may
-have already given you. A title-index recall is cheap; prefer checking first
-over assuming nothing is stored.
+const READ_ATTACHMENT_DESCRIPTION = [
+    'Read an attachment stored on a memory: text/JSON/JSONL as UTF-8, PNG/JPEG/WebP/GIF images up to 5 MB as a viewable image block, and other binary media as base64.',
+    'Call after `get_memory` lists attachments on a memory, especially chat digests with a `file` attachment captioned "Full transcript (source file)". Prefer this over opening a transcript\'s original filesystem path, which may have moved or been deleted since ingestion.',
+].join('\n\n');
 
-Behavior: hybrid semantic + BM25 search, fused by relevance. To ask "is there
-anything in memory about this file?", pass the image, audio or video as
-\`attachments\` (a local \`path\`), with or without a \`query\`; it is matched
-against stored text and media alike. Always returns up to 10 hits as title + id only (plus a track-record line when outcome stats
-exist). Most tasks end here with nothing useful — that is expected. When a
-title looks clearly task-relevant, open THAT memory with \`get_memory({ id })\`.
-Do not expect bodies from this tool.
-
-Setting \`GEMDEX_TRUST_RANKING=true\` re-ranks the title index by track record
-(off by default; ranking stays pure relevance until you opt in).
-`;
-
-const GET_MEMORY_DESCRIPTION = `
-Load the full content of one stored memory by id.
-
-🎯 **When to use**: after \`recall\` returns a title that looks clearly relevant
-to the current task — or when you already have an exact id from \`save_memory\`.
-This is the only MCP path that returns the full parent body. Most recalls need
-no follow-up; only open memories you actually intend to use.
-
-Behavior: returns title, id, relative age, optional track-record and attachment
-metadata, and the full content. Use \`read_attachment\` afterward if you need
-attachment/transcript bytes. Opening a memory counts as a recall for the
-per-client outcome ledger (feeds track-record / optional trust ranking).
-`;
-
-const UPDATE_MEMORY_DESCRIPTION = `
-Revise an existing memory in place, identified by its id.
-
-🎯 **When to use**: proactively whenever you discover a stored memory is
-outdated, wrong, or duplicated — not only when the user asks
-("the notarization step changed — update that memory"). If you learn a better
-fact, or a \`save_memory\` response flags "⚠ similar existing memories already
-stored", prefer correcting/consolidating the existing memory in place over
-leaving stale or conflicting copies. Get the id from a prior save_memory,
-recall, or get_memory result.
-
-Two ways to change the text:
-- \`edits\`: targeted find-and-replace — preferred for large memories. Pass an
-  array of \`{ oldText, newText, replaceAll? }\`; you emit only the changed
-  snippets instead of resending the whole note. Each \`oldText\` must match
-  exactly and be unique (set \`replaceAll: true\` to change every occurrence).
-- \`content\`: full replacement of the text. Use for small memories or rewrites.
-\`content\` and \`edits\` are mutually exclusive.
-
-Behavior: re-chunks and re-embeds the resulting content under the same id.
-Omitted fields are preserved — leave out \`content\`/\`edits\` to keep the prior
-text, leave out \`attachments\` to keep the prior attachments (pass
-\`attachments: []\` to clear them). Supplied attachments replace the existing
-ones and follow the \`save_memory\` rules: image/audio/video files are embedded,
-text files are stored only. Each attachment is either a local file \`path\`
-(preferred) or inline base64 \`data\`. To remove a memory entirely, use \`delete_memory\`.
-`;
-
-const REPORT_OUTCOME_DESCRIPTION = `
-Report how acting on a recalled memory went, so the memory layer learns which
-memories are trustworthy.
-
-🎯 **When to use**: right after you used a recalled memory and the outcome is
-clear — \`worked\` (followed it and it was correct), \`failed\` (its information
-was wrong or broken), \`stale\` (clearly outdated, e.g. rotated credentials or
-moved paths). One call per memory actually used; do not report memories you
-merely saw in results. This is meta-feedback on the memory layer itself and is
-the one gemdex tool you should call without being asked, whenever a clear
-outcome exists.
-
-Recorded locally in a per-client ledger keyed by memory id (not written back
-into the memory itself). With \`GEMDEX_TRUST_RANKING=true\` it also adjusts
-future \`recall\` ranking — proven memories rank higher, memories that have
-burned the agent rank lower.
-`;
-
-const READ_ATTACHMENT_DESCRIPTION = `
-Read an attachment on a stored memory: text files as UTF-8, images as an
-image you can view, other media as base64.
-
-🎯 **When to use**: after \`get_memory\` shows a memory with attachments —
-especially chat digests that include a \`file\` attachment captioned
-"Full transcript (source file)". Prefer this over opening the transcript's
-original path, which may have moved or been deleted since it was ingested.
-
-Args: \`memory_id\` (required), optional \`attachment_id\` (omit when there is
-exactly one attachment, or a single transcript/\`file\` attachment), optional
-\`max_chars\` (default ~1.5M; truncates with a clear overflow note).
-`;
-
-
-const DELETE_MEMORY_DESCRIPTION = `
-Permanently delete a stored memory by id (and its attachments/blobs).
-
-🎯 **When to use**: when a memory is obsolete, wrong beyond repair, duplicated
-after consolidation, or the user explicitly asks to forget something. Prefer
-\`update_memory\` when the facts can be corrected in place. Get the id from a
-prior save_memory, recall, or get_memory result.
-
-Behavior: removes the memory and its attachment files from the local store.
-Also clears this client's per-memory outcome
-stats for that id. Irreversible via MCP — confirm with the user when unsure.
-`;
+const DELETE_MEMORY_DESCRIPTION = [
+    'Permanently delete a memory and its stored attachments by `id`, and clear its outcome stats.',
+    'Use when a memory is obsolete, wrong beyond repair, duplicated after consolidation, or the user asks to forget it. Prefer `update_memory` whenever facts can be corrected in place. Deletion is irreversible via MCP; confirm with the user when deletion intent is unclear.',
+].join('\n\n');
 
 // JSON-schema fragment for the optional attachments array shared by
 // save_memory / update_memory. Each item is EITHER a local file `path`
 // (preferred for agents — the server reads + base64-encodes it, so no
 // megabytes of base64 land in tool-call args) OR inline base64 `data`.
-const ATTACHMENTS_SCHEMA = {
+const ATTACHMENT_ITEM_SCHEMA = {
+    type: "object",
+    properties: {
+        path: {
+            type: "string",
+            description: "Local file path (absolute, ~/, cwd-relative, or file:// URL) to an image (.png .jpg .webp .gif), audio (.wav .mp3 .m4a .flac .aac .aiff), video (.mp4 .mov .m4v .webm), or text (.txt .json .jsonl .ndjson) file. Preferred over 'data'; mutually exclusive with 'data'.",
+        },
+        mimeType: {
+            type: "string",
+            description: "MIME type, e.g. 'image/png', 'audio/mpeg', 'video/mp4', 'text/plain'. Required with 'data'; optional with 'path'.",
+        },
+        data: {
+            type: "string",
+            description: "Base64-encoded file bytes. Mutually exclusive with 'path'.",
+        },
+        caption: {
+            type: "string",
+            description: "Optional short description or transcript summary for this attachment; adds keyword matching (especially helpful for audio).",
+        },
+    },
+    anyOf: [
+        { required: ["path"] },
+        { required: ["data", "mimeType"] },
+    ],
+} as const;
+
+const SAVE_ATTACHMENTS_SCHEMA = {
     type: "array",
     description:
-        "Optional files stored with the memory. Images, audio and video are embedded and searchable; " +
-        "text files are stored only. Each item is either a local file 'path' (preferred — the server " +
-        "reads the bytes off disk; mimeType is inferred from the extension) or inline base64 'data' " +
-        "with a 'mimeType'. Per memory: 8 images, 4 audio (5 min each), 2 videos, 4 text files; 100 MiB per file.",
-    items: {
-        type: "object",
-        properties: {
-            path: {
-                type: "string",
-                description: "Absolute (or ~/cwd-relative) path to a local image (.png .jpg .webp .gif), audio (.wav .mp3 .m4a .flac .aac .aiff), video (.mp4 .mov .m4v .webm) or text (.txt .json .jsonl .ndjson) file. Preferred over 'data'. Mutually exclusive with 'data'.",
-            },
-            mimeType: {
-                type: "string",
-                description: "e.g. image/png, audio/mpeg, video/mp4, text/plain. Required with 'data'; optional with 'path' (inferred from the extension).",
-            },
-            data: {
-                type: "string",
-                description: "Base64-encoded bytes of the attachment. Mutually exclusive with 'path'.",
-            },
-            caption: {
-                type: "string",
-                description: "Optional short description or transcript of this attachment; adds keyword matching.",
-            },
-        },
-        anyOf: [
-            { required: ["path"] },
-            { required: ["data", "mimeType"] },
-        ],
-    },
+        "Optional files stored with the memory. Pass a local file 'path' (preferred; avoids large base64 arguments and infers 'mimeType' from the extension) or inline base64 'data' with 'mimeType'. " +
+        "Images, audio, and video are searchable; text/JSON/JSONL are stored only; PDFs are rejected. " +
+        "Limits per memory: 8 images, 4 audio (max 5 min each), 2 videos (max 10 min each), 4 text files; 100 MiB per file.",
+    items: ATTACHMENT_ITEM_SCHEMA,
+} as const;
+
+const UPDATE_ATTACHMENTS_SCHEMA = {
+    type: "array",
+    description:
+        "Optional replacement files for the memory. Omit to keep existing attachments; pass [] to clear them. " +
+        "Pass a local file 'path' (preferred; avoids large base64 arguments and infers 'mimeType' from the extension) or inline base64 'data' with 'mimeType'. " +
+        "Images, audio, and video are searchable; text/JSON/JSONL are stored only; PDFs are rejected. " +
+        "Limits per memory: 8 images, 4 audio (max 5 min each), 2 videos (max 10 min each), 4 text files; 100 MiB per file.",
+    items: ATTACHMENT_ITEM_SCHEMA,
 } as const;
 
 // Example media for recall: the same path-or-data items, without captions.
 const RECALL_ATTACHMENTS_SCHEMA = {
     type: "array",
     description:
-        "Optional image, audio or video files to search by, e.g. to check whether anything in memory " +
-        "relates to this file. Each item is a local file 'path' (preferred) or inline base64 'data' with a 'mimeType'.",
+        "Optional example image, audio, or video files to search by, matched against stored text and media. " +
+        "Pass a local file 'path' (preferred) or inline base64 'data' with 'mimeType'. Text files are not supported.",
     items: {
         type: "object",
         properties: {
             path: {
                 type: "string",
-                description: "Absolute (or ~/cwd-relative) path to a local image, audio or video file. Mutually exclusive with 'data'.",
+                description: "Local file path (absolute, ~/, cwd-relative, or file:// URL) to an image, audio, or video file. Mutually exclusive with 'data'.",
             },
             mimeType: {
                 type: "string",
-                description: "e.g. image/png, audio/mpeg, video/mp4. Required with 'data'; optional with 'path'.",
+                description: "MIME type, e.g. 'image/png', 'audio/mpeg', 'video/mp4'. Required with 'data'; optional with 'path'.",
             },
             data: {
                 type: "string",
@@ -249,7 +167,7 @@ class GemdexMemoryServer {
     constructor(config: GemdexConfig) {
         this.server = new Server(
             { name: config.name, version: config.version },
-            { capabilities: { tools: {} } },
+            { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS },
         );
 
         this.setupTools();
@@ -266,13 +184,13 @@ class GemdexMemoryServer {
                         properties: {
                             content: {
                                 type: "string",
-                                description: "The memory content. A one-line fact or a long playbook — anything. Recommended; optional only when attachments are provided.",
+                                description: "Memory text, from a one-line fact to a full runbook. Optional only when 'attachments' is provided.",
                             },
                             title: {
                                 type: "string",
-                                description: "Optional human-readable name. Auto-derived from content if omitted.",
+                                description: "Short human-readable title, e.g. 'macOS notarization flags'. Auto-derived from 'content' if omitted.",
                             },
-                            attachments: ATTACHMENTS_SCHEMA,
+                            attachments: SAVE_ATTACHMENTS_SCHEMA,
                         },
                         required: [],
                     },
@@ -285,7 +203,7 @@ class GemdexMemoryServer {
                         properties: {
                             query: {
                                 type: "string",
-                                description: "Natural-language description of what to recall. Optional when 'attachments' are given.",
+                                description: "Natural-language search query, e.g. 'deploy script staging host'. Optional when 'attachments' is provided.",
                             },
                             attachments: RECALL_ATTACHMENTS_SCHEMA,
                         },
@@ -300,7 +218,7 @@ class GemdexMemoryServer {
                         properties: {
                             id: {
                                 type: "string",
-                                description: "The id of the memory to open (from recall or save_memory).",
+                                description: "Memory ID from 'recall' or 'save_memory', e.g. 'mem-abc123'.",
                             },
                         },
                         required: ["id"],
@@ -314,30 +232,29 @@ class GemdexMemoryServer {
                         properties: {
                             id: {
                                 type: "string",
-                                description: "The id of the memory to revise (from save_memory, recall, or get_memory).",
+                                description: "Memory ID to revise (from 'save_memory', 'recall', or 'get_memory').",
                             },
                             content: {
                                 type: "string",
-                                description: "Full replacement text. Omit to keep the existing text. Mutually exclusive with 'edits'; prefer 'edits' for large memories.",
+                                description: "Full replacement text. Omit to keep existing text. Mutually exclusive with 'edits'.",
                             },
                             edits: {
                                 type: "array",
-                                description:
-                                    "Targeted find-and-replace edits applied to the current content — the preferred way to change part of a large memory without resending the whole note. Applied in order. Mutually exclusive with 'content'.",
+                                description: "Ordered literal find-and-replace edits applied to current content. Preferred for partial updates to large memories. Mutually exclusive with 'content'.",
                                 items: {
                                     type: "object",
                                     properties: {
                                         oldText: {
                                             type: "string",
-                                            description: "Exact substring to find (literal, not regex). Must be unique unless 'replaceAll' is true.",
+                                            description: "Exact literal substring to find (not regex). Must be unique unless 'replaceAll' is true.",
                                         },
                                         newText: {
                                             type: "string",
-                                            description: "Text to replace 'oldText' with. Must differ from 'oldText'.",
+                                            description: "Replacement text. Must differ from 'oldText'.",
                                         },
                                         replaceAll: {
                                             type: "boolean",
-                                            description: "Replace every occurrence of 'oldText'. Defaults to false (requires a unique match).",
+                                            description: "Replace every occurrence of 'oldText'. Default: false (requires a unique match).",
                                         },
                                     },
                                     required: ["oldText", "newText"],
@@ -345,9 +262,9 @@ class GemdexMemoryServer {
                             },
                             title: {
                                 type: "string",
-                                description: "Optional new title. Omit to keep the existing title.",
+                                description: "New title. Omit to keep the existing title.",
                             },
-                            attachments: ATTACHMENTS_SCHEMA,
+                            attachments: UPDATE_ATTACHMENTS_SCHEMA,
                         },
                         required: ["id"],
                     },
@@ -360,16 +277,16 @@ class GemdexMemoryServer {
                         properties: {
                             id: {
                                 type: "string",
-                                description: "The id of the memory you acted on (from a prior get_memory or save_memory result).",
+                                description: "Memory ID you acted on (from 'get_memory' or 'save_memory').",
                             },
                             outcome: {
                                 type: "string",
                                 enum: ["worked", "failed", "stale"],
-                                description: "'worked' — followed it and it was correct. 'failed' — its information was wrong or broken. 'stale' — clearly outdated (e.g. rotated credentials, moved paths).",
+                                description: "'worked': accurate and helped; 'failed': wrong or caused an error; 'stale': outdated (e.g. rotated credentials or moved paths).",
                             },
                             note: {
                                 type: "string",
-                                description: "Optional one-line note on what happened (e.g. \"notarytool flags changed; --wait no longer accepts --timeout\"). Capped at 500 characters.",
+                                description: "Optional one-line explanation, e.g. 'notarytool no longer accepts --timeout'. Capped at 500 characters.",
                             },
                         },
                         required: ["id", "outcome"],
@@ -383,15 +300,15 @@ class GemdexMemoryServer {
                         properties: {
                             memory_id: {
                                 type: "string",
-                                description: "Id of the parent memory (from save_memory, recall, or get_memory).",
+                                description: "Parent memory ID (from 'get_memory', 'recall', or 'save_memory').",
                             },
                             attachment_id: {
                                 type: "string",
-                                description: "Optional attachment id. Omit when the memory has a single attachment or a single Full transcript file attachment.",
+                                description: "Attachment ID from 'get_memory'. Omit when the memory has one attachment or one 'file'/transcript attachment.",
                             },
                             max_chars: {
                                 type: "number",
-                                description: "Max characters of text/base64 to return (default 1500000). Truncates with an overflow note when exceeded.",
+                                description: "Max UTF-8 or base64 characters to return. Default: 1500000; truncates with a notice showing how many characters remain.",
                             },
                         },
                         required: ["memory_id"],
@@ -405,7 +322,7 @@ class GemdexMemoryServer {
                         properties: {
                             id: {
                                 type: "string",
-                                description: "The id of the memory to delete (from save_memory, recall, or get_memory).",
+                                description: "Memory ID to permanently delete (from 'save_memory', 'recall', or 'get_memory').",
                             },
                         },
                         required: ["id"],
