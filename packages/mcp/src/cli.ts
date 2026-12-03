@@ -4,6 +4,7 @@ import {
     checkClaudeCode,
     ClaudeCodeReadiness,
     DEFAULT_CLAUDE_MODEL,
+    FetchLike,
     hasTranscriptAttachment,
     INFERENCE_MODELS,
     INFERENCE_PRICING_AS_OF,
@@ -20,6 +21,7 @@ import { createConfig } from './config.js';
 import { errorMessage } from './errors.js';
 import { createMemoryBackend } from './memory.js';
 import { installLocalModel, localModelStatusWithLegacy, migrateLegacyMemories } from './local-model.js';
+import { createSelectedDigester, OpenRouterService, selectedModels, withSelectedEstimates } from './inference-settings.js';
 
 interface CliIo {
     stdout: (message: string) => void;
@@ -34,6 +36,8 @@ interface CliDependencies {
     createIngestManager?: () => IngestManager;
     /** Overridable so tests never spawn the real Claude Code CLI. */
     checkClaudeCode?: () => Promise<ClaudeCodeReadiness>;
+    /** Overridable so tests never call OpenRouter. */
+    fetch?: FetchLike;
 }
 
 const defaultIo: CliIo = {
@@ -63,8 +67,10 @@ attaching the full transcript blob. Missing files are skipped with a message.
 ingest-history distills coding-agent chat transcripts (Claude Code, Factory
 CLI, Codex, Antigravity, or any folder of .jsonl sessions) into one memory per
 session (digest text + full transcript as a non-embedded attachment). Digests
-are written by your local Claude Code CLI (claude -p with Haiku), using the
-login Claude Code already has. Only never-before-ingested sessions are
+are written by the inference provider selected in the desktop app: by default
+your local Claude Code CLI (claude -p with Haiku, using the login Claude Code
+already has), or OpenRouter with the saved key and model (--model overrides
+the model). Only never-before-ingested sessions are
 processed; previously ingested sessions are never reprocessed. Defaults to
 detected presets. --dry-run prints the scan + cost estimate.
 `;
@@ -197,6 +203,16 @@ function describeClaude(readiness: ClaudeCodeReadiness): string {
     return `${readiness.status}${readiness.message ? ` — ${readiness.message}` : ''}`;
 }
 
+function openRouterService(store: ClientConfigStore, dependencies: CliDependencies): OpenRouterService {
+    return new OpenRouterService(store, dependencies.fetch ? { fetch: dependencies.fetch } : {});
+}
+
+/** Readiness of the saved OpenRouter key; call after `check()`. */
+function describeOpenRouter(service: OpenRouterService): string {
+    const state = service.readinessState();
+    return `${state.status} with ${service.model()}${state.message ? ` — ${state.message}` : ''}`;
+}
+
 export async function runCli(args: string[], dependencies: CliDependencies = {}): Promise<number | null> {
     const store = dependencies.store ?? new ClientConfigStore();
     const io = dependencies.io ?? defaultIo;
@@ -229,13 +245,19 @@ export async function runCli(args: string[], dependencies: CliDependencies = {})
             if ((model.legacyMemories ?? 0) > 0) {
                 io.stdout(`Legacy memories awaiting migration: ${model.legacyMemories} — run npx gemdex-mcp migrate\n`);
             }
+            const service = openRouterService(store, dependencies);
+            if (service.provider() === 'openrouter') {
+                await service.check();
+                io.stdout(`OpenRouter (ingestion + hygiene): ${describeOpenRouter(service)}\n`);
+                return 0;
+            }
             const claude = await (dependencies.checkClaudeCode ?? (() => checkClaudeCode()))();
             io.stdout(`Claude Code (ingestion + hygiene): ${describeClaude(claude)}\n`);
             return 0;
         }
 
         if (command === 'ingest-history') {
-            return await runIngestHistory(args.slice(1), io, createBackend, dependencies);
+            return await runIngestHistory(args.slice(1), io, createBackend, openRouterService(store, dependencies), dependencies);
         }
 
         if (command === 'backfill-transcripts') {
@@ -294,22 +316,32 @@ function formatUsd(value: number): string {
     return `$${value.toFixed(2)}`;
 }
 
-/** Scan → estimate → digest (Claude Code) → upsert into the local store. */
+/** Scan → estimate → digest (selected provider) → upsert into the local store. */
 async function runIngestHistory(
     args: string[],
     io: CliIo,
     createBackend: () => MemoryBackend,
+    service: OpenRouterService,
     dependencies: CliDependencies,
 ): Promise<number> {
-    const model = optionValue(args, '--model') ?? DEFAULT_CLAUDE_MODEL;
-    if (!INFERENCE_MODELS[model]) {
-        throw new Error(`Unsupported model "${model}". Supported: ${Object.keys(INFERENCE_MODELS).join(', ')}`);
+    const openrouter = service.provider() === 'openrouter';
+    const requested = optionValue(args, '--model');
+    let model: string;
+    if (openrouter) {
+        model = requested ?? service.model();
+        await service.assertKnownModel(model);
+    } else {
+        model = requested ?? DEFAULT_CLAUDE_MODEL;
+        if (!INFERENCE_MODELS[model]) {
+            throw new Error(`Unsupported model "${model}". Supported: ${Object.keys(INFERENCE_MODELS).join(', ')}`);
+        }
     }
     const dryRun = args.includes('--dry-run');
-    const manager = dependencies.createIngestManager?.() ?? new IngestManager();
+    const manager = dependencies.createIngestManager?.()
+        ?? new IngestManager({ createDigester: (selected) => createSelectedDigester(service, selected) });
 
     const folders = parseIngestSources(args);
-    const scan = manager.scan(folders);
+    const scan = await manager.scan(folders);
     io.stdout(
         `Sessions — new: ${scan.processableFiles.length}, ` +
         `previously ingested and changed (skipped): ${scan.buckets.changedFiles.length}, ` +
@@ -326,17 +358,38 @@ async function runIngestHistory(
         return 0;
     }
     io.stdout(`Estimated input tokens: ~${scan.estimatedInputTokens.toLocaleString()}\n`);
-    io.stdout(`Cost at Anthropic API list price (as of ${INFERENCE_PRICING_AS_OF}):\n`);
-    for (const estimate of scan.estimates) {
-        const marker = estimate.model === model ? '*' : ' ';
-        io.stdout(`  ${marker} ${estimate.model.padEnd(12)} ${formatUsd(estimate.usd)}\n`);
+    if (openrouter) {
+        const { pricingAsOf, priced } = await selectedModels(service, model);
+        const { estimates } = await withSelectedEstimates(service, scan, model);
+        if (priced) {
+            io.stdout(`Cost at OpenRouter price (as of ${pricingAsOf}):\n`);
+            for (const estimate of estimates) {
+                io.stdout(`  * ${estimate.model} $${estimate.usd.toFixed(4)}\n`);
+            }
+        } else {
+            io.stdout(`OpenRouter pricing for ${model} is unavailable right now.\n`);
+        }
+        io.stdout('  OpenRouter bills your key per token.\n');
+    } else {
+        io.stdout(`Cost at Anthropic API list price (as of ${INFERENCE_PRICING_AS_OF}):\n`);
+        for (const estimate of scan.estimates) {
+            const marker = estimate.model === model ? '*' : ' ';
+            io.stdout(`  ${marker} ${estimate.model.padEnd(12)} ${formatUsd(estimate.usd)}\n`);
+        }
+        io.stdout('  A Claude subscription login is not billed per token; usage counts toward your plan limits.\n');
     }
-    io.stdout('  A Claude subscription login is not billed per token; usage counts toward your plan limits.\n');
     if (dryRun) return 0;
 
-    const claude = await (dependencies.checkClaudeCode ?? (() => checkClaudeCode()))();
-    if (claude.status !== 'ready') {
-        throw new Error(`Claude Code is not ready: ${describeClaude(claude)}`);
+    if (openrouter) {
+        await service.check();
+        if (service.readinessState().status !== 'ready') {
+            throw new Error(`OpenRouter is not ready: ${describeOpenRouter(service)}`);
+        }
+    } else {
+        const claude = await (dependencies.checkClaudeCode ?? (() => checkClaudeCode()))();
+        if (claude.status !== 'ready') {
+            throw new Error(`Claude Code is not ready: ${describeClaude(claude)}`);
+        }
     }
 
     const target = createBackend();

@@ -12,6 +12,7 @@ import type {
     AttachmentBytes,
     ClaudeCodeReadiness,
     Digester,
+    FetchLike,
     ImportRecordsResult,
     IngestProgress,
     IngestRunOptions,
@@ -29,6 +30,7 @@ import type {
 } from 'gemdex-core';
 import { ClientConfigStore } from './cli-config.js';
 import { runCli } from './cli.js';
+import { OPENROUTER_KEY_ENV } from './inference-settings.js';
 
 let rootDir: string;
 let savedHome: string | undefined;
@@ -83,21 +85,22 @@ function makeState(pendingCount: number): FakeManagerState {
             buckets: { newFiles: [...files], changedFiles: [], upToDate: [], skippedActive: [] },
             processableFiles: files,
             skippedTrivialFiles: [],
+            sessions: [],
             pendingCount,
             estimatedInputTokens: 12_345,
             estimatedOutputTokens: 800 * pendingCount,
             estimates: [{ model: 'haiku', usd: 1.23 }],
         },
-        runResult: { state: 'done', processed: pendingCount, failed: 0, skipped: 0, total: pendingCount },
+        runResult: { state: 'done', processed: pendingCount, failed: 0, skipped: 0, total: pendingCount, saved: [], failures: [] },
         runs: [],
         targets: [],
-        progress: { state: 'idle', processed: 0, failed: 0, skipped: 0, total: 0 },
+        progress: { state: 'idle', processed: 0, failed: 0, skipped: 0, total: 0, saved: [], failures: [] },
     };
 }
 
 function fakeManager(state: FakeManagerState): IngestManager {
     const manager: Pick<IngestManager, 'scan' | 'run' | 'getProgress' | 'isRunning' | 'cancel'> = {
-        scan: () => state.scanResult,
+        scan: async () => state.scanResult,
         run: async (options, target) => {
             state.runs.push(options);
             state.targets.push(target);
@@ -116,6 +119,7 @@ interface RunOptions {
     manager?: IngestManager;
     checkClaudeCode?: () => Promise<ClaudeCodeReadiness>;
     backend?: MemoryBackend;
+    fetch?: FetchLike;
 }
 
 interface RunResult {
@@ -141,6 +145,7 @@ async function run(args: string[], options: RunOptions = {}): Promise<RunResult>
             stderr: (message) => { stderr += message; },
         },
         ...(options.manager && { createIngestManager: () => options.manager! }),
+        ...(options.fetch && { fetch: options.fetch }),
         createBackend: () => {
             backendsCreated += 1;
             return options.backend ?? new RecordingBackend();
@@ -220,12 +225,12 @@ test('ingest-history runs through the local backend, ticks progress, and reports
     t.mock.timers.enable({ apis: ['setInterval'] });
     const state = makeState(3);
     state.duringRun = (current) => {
-        current.progress = { state: 'running', processed: 1, failed: 1, skipped: 0, total: 3 };
+        current.progress = { state: 'running', processed: 1, failed: 1, skipped: 0, total: 3, saved: [], failures: [] };
         t.mock.timers.tick(1000);
-        current.progress = { state: 'running', processed: 2, failed: 1, skipped: 0, total: 3 };
+        current.progress = { state: 'running', processed: 2, failed: 1, skipped: 0, total: 3, saved: [], failures: [] };
         t.mock.timers.tick(1000);
     };
-    state.runResult = { state: 'done', processed: 3, failed: 0, skipped: 2, total: 3 };
+    state.runResult = { state: 'done', processed: 3, failed: 0, skipped: 2, total: 3, saved: [], failures: [] };
     const backend = new RecordingBackend();
 
     const result = await run(['ingest-history', '--source', rootDir, '--source', 'factory'], {
@@ -261,7 +266,7 @@ test('ingest-history stops ticking after the run finishes', async (t) => {
 
 test('ingest-history exits 1 when any session fails', async () => {
     const state = makeState(2);
-    state.runResult = { state: 'done', processed: 1, failed: 1, skipped: 0, total: 2 };
+    state.runResult = { state: 'done', processed: 1, failed: 1, skipped: 0, total: 2, saved: [], failures: [] };
     const result = await run(['ingest-history', '--source', rootDir], { manager: fakeManager(state) });
     assert.equal(result.code, 1);
     assert.match(result.stdout, /Done — Ingested: 1, Failed: 1/);
@@ -375,4 +380,74 @@ test('ingest-history end to end: real manager with an injected digester writes o
     assert.match(second.stdout, /Nothing to ingest/);
     assert.equal(digester.digested.length, 2);
     assert.equal(second.claudeChecks, 0);
+});
+
+/** OpenRouter stand-in: catalog, key probe and structured completions. */
+function fakeOpenRouter(key: string) {
+    const state = { completions: [] as Array<Record<string, any>>, keyChecks: 0 };
+    const fetch: FetchLike = async (url, init = {}) => {
+        const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+        const auth = (init.headers as Record<string, string> | undefined)?.Authorization;
+        if (url.endsWith('/models')) {
+            return json(200, { data: [{
+                id: 'openai/gpt-6-luna', name: 'OpenAI: GPT-6 Luna', context_length: 1000,
+                pricing: { prompt: '0.0000001', completion: '0.0000005' },
+                supported_parameters: ['response_format', 'structured_outputs'],
+            }] });
+        }
+        if (auth !== `Bearer ${key}`) return json(401, { error: { code: 401, message: 'User not found.' } });
+        if (url.endsWith('/key')) {
+            state.keyChecks += 1;
+            return json(200, { data: { label: 'sk-or-...e6a', usage: 0, limit: null, limit_remaining: null } });
+        }
+        const body = JSON.parse(init.body as string) as Record<string, any>;
+        state.completions.push(body);
+        const output = { title: 'OpenRouter digest', what_was_done: 'Signed.', how_to_reproduce: [], tools_and_services: [], credentials_and_config: [], gotchas: [] };
+        return json(200, {
+            model: body.model,
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }],
+            usage: { prompt_tokens: 20, completion_tokens: 5, cost: 0.00002 },
+        });
+    };
+    return { state, fetch };
+}
+
+test('ingest-history and status use OpenRouter when it is the selected provider', async () => {
+    process.env.HOME = rootDir; // the default ledger and scan cache live under ~/.gemdex
+    const savedKey = process.env[OPENROUTER_KEY_ENV];
+    delete process.env[OPENROUTER_KEY_ENV];
+    try {
+        const sessions = path.join(rootDir, 'sessions');
+        writeSession(path.join(sessions, 'alpha.jsonl'), 'alpha');
+        const key = 'sk-or-v1-0123456789abcdef0123456789abcdef2e6a';
+        const config = new ClientConfigStore({ rootDir });
+        config.setInferenceSettings({ provider: 'openrouter', openrouterModel: 'openai/gpt-6-luna' });
+        const openrouter = fakeOpenRouter(key);
+
+        const noKey = await run(['ingest-history', '--source', sessions], { fetch: openrouter.fetch });
+        assert.equal(noKey.code, 1);
+        assert.match(noKey.stdout, /Cost at OpenRouter price \(as of \d{4}-\d{2}-\d{2}\):\n {2}\* openai\/gpt-6-luna \$0\.\d{4}/);
+        assert.match(noKey.stderr, /OpenRouter is not ready: needs-key with openai\/gpt-6-luna/);
+        assert.equal(openrouter.state.completions.length, 0);
+
+        const unknown = await run(['ingest-history', '--model', 'haiku', '--source', sessions], { fetch: openrouter.fetch });
+        assert.equal(unknown.code, 1);
+        assert.match(unknown.stderr, /OpenRouter has no structured-output model "haiku"/);
+
+        config.setEnv(OPENROUTER_KEY_ENV, key);
+        const status = await run(['status'], { fetch: openrouter.fetch });
+        assert.match(status.stdout, /OpenRouter \(ingestion \+ hygiene\): ready with openai\/gpt-6-luna/);
+        assert.equal(status.claudeChecks, 0);
+
+        const backend = new RecordingBackend();
+        const result = await run(['ingest-history', '--source', sessions], { fetch: openrouter.fetch, backend });
+        assert.equal(result.code, 0, result.stderr);
+        assert.match(result.stdout, /Done — Ingested: 1, Failed: 0/);
+        assert.equal(result.claudeChecks, 0);
+        assert.deepEqual(openrouter.state.completions.map((body) => body.model), ['openai/gpt-6-luna']);
+        assert.deepEqual(backend.imported.map((record) => [record.id, record.title]), [['chat:custom:alpha', 'OpenRouter digest']]);
+    } finally {
+        if (savedKey === undefined) delete process.env[OPENROUTER_KEY_ENV];
+        else process.env[OPENROUTER_KEY_ENV] = savedKey;
+    }
 });

@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { ClaudeCodeRunner, DEFAULT_CLAUDE_MODEL, assertSupportedModel } from '../inference/claude-code';
+import type { StructuredRunner } from '../inference/structured-runner';
 import { ParsedSession, SessionDigest, SessionMeta } from './types';
 import { renderTranscript } from './transcript-parser';
 
@@ -13,6 +14,8 @@ export const ESTIMATED_OUTPUT_TOKENS_PER_SESSION = 800;
  */
 export interface Digester {
     readonly model: string;
+    /** Parallel digests the ingest manager runs; it uses its default when unset. */
+    readonly concurrency?: number;
     digest(session: ParsedSession): Promise<SessionDigest>;
 }
 
@@ -241,20 +244,23 @@ export class SessionDigester implements Digester {
     }
 }
 
-export interface ClaudeCodeDigesterConfig {
-    model?: string;
-    runner?: ClaudeCodeRunner;
+export interface StructuredDigesterConfig {
+    runner: StructuredRunner;
+    /** Provider model id, passed through unvalidated. */
+    model: string;
+    concurrency?: number;
 }
 
-/** Digests one session through the user's local Claude Code CLI. */
-export class ClaudeCodeDigester implements Digester {
+/** Digests one session through any {@link StructuredRunner} (e.g. OpenRouter). */
+export class StructuredDigester implements Digester {
     readonly model: string;
-    private readonly runner: ClaudeCodeRunner;
+    readonly concurrency?: number;
+    private readonly runner: StructuredRunner;
 
-    constructor(config: ClaudeCodeDigesterConfig = {}) {
-        this.model = config.model ?? DEFAULT_CLAUDE_MODEL;
-        assertSupportedModel(this.model);
-        this.runner = config.runner ?? new ClaudeCodeRunner();
+    constructor(config: StructuredDigesterConfig) {
+        this.model = config.model;
+        this.runner = config.runner;
+        if (config.concurrency !== undefined) this.concurrency = config.concurrency;
     }
 
     async digest(session: ParsedSession): Promise<SessionDigest> {
@@ -263,7 +269,22 @@ export class ClaudeCodeDigester implements Digester {
             systemPrompt: DIGEST_SYSTEM_INSTRUCTION,
             prompt: buildDigestPrompt(session),
             schema: DIGEST_RESPONSE_SCHEMA,
+            schemaName: 'session_digest',
         });
         return parseDigestOutput(output);
+    }
+}
+
+export interface ClaudeCodeDigesterConfig {
+    model?: string;
+    runner?: StructuredRunner;
+}
+
+/** Digests one session through the user's local Claude Code CLI. */
+export class ClaudeCodeDigester extends StructuredDigester {
+    constructor(config: ClaudeCodeDigesterConfig = {}) {
+        const model = config.model ?? DEFAULT_CLAUDE_MODEL;
+        assertSupportedModel(model);
+        super({ model, runner: config.runner ?? new ClaudeCodeRunner() });
     }
 }

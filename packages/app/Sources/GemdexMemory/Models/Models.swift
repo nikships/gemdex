@@ -181,6 +181,84 @@ struct ConfigSummary: Codable, Sendable {
     let configured: Bool
     var embedding: EmbeddingStatus
     var claudeCode: ClaudeCodeReadiness
+    /// Readiness of the provider selected for ingestion and hygiene.
+    var inference: InferenceReadiness?
+}
+
+// MARK: - AI provider for ingestion + hygiene (`/settings/inference*`)
+
+/// `GET /config` `inference`: the selected provider's readiness. `status` is
+/// `ready | checking | missing | unauthenticated | needs-key | error`.
+struct InferenceReadiness: Codable, Equatable, Sendable {
+    let provider: String
+    let status: String
+    let message: String?
+    let model: String
+
+    var isOpenRouter: Bool { provider == "openrouter" }
+}
+
+struct InferencePricing: Codable, Equatable, Sendable {
+    let inputUsdPerMTok: Double
+    let outputUsdPerMTok: Double
+}
+
+struct OpenRouterKeyInfo: Codable, Equatable, Sendable {
+    let label: String?
+    let usageUsd: Double?
+    let limitUsd: Double?
+    let limitRemainingUsd: Double?
+    let isFreeTier: Bool?
+}
+
+struct OpenRouterSettings: Codable, Equatable, Sendable {
+    let hasKey: Bool
+    let environmentKey: Bool?
+    let keyHint: String?
+    let model: String
+    let defaultModel: String
+    let keyInfo: OpenRouterKeyInfo?
+}
+
+/// `GET|PUT /settings/inference`.
+struct InferenceSettings: Codable, Equatable, Sendable {
+    let provider: String
+    let status: String
+    let message: String?
+    let model: String
+    let pricing: InferencePricing?
+    let concurrency: Int
+    let claudeCode: ClaudeCodeReadiness
+    let openrouter: OpenRouterSettings
+
+    var readiness: InferenceReadiness {
+        InferenceReadiness(provider: provider, status: status, message: message, model: model)
+    }
+}
+
+/// One OpenRouter model that supports structured outputs.
+struct InferenceModelOption: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let contextLength: Int
+    let inputUsdPerMTok: Double
+    let outputUsdPerMTok: Double
+}
+
+/// `GET /settings/inference/models`.
+struct InferenceModelCatalog: Codable, Sendable {
+    let models: [InferenceModelOption]
+    let fetchedAt: Double
+    let defaultModel: String
+}
+
+/// `POST /settings/inference/test`.
+struct InferenceTestResult: Codable, Sendable {
+    let ok: Bool
+    let model: String?
+    let latencyMs: Double?
+    let costUsd: Double?
+    let error: String?
 }
 
 /// One record that failed to import (`POST /import`).
@@ -276,6 +354,9 @@ struct IngestScanSummary: Codable, Sendable {
     let estimatedInputTokens: Int
     let estimatedOutputTokens: Int
     let estimates: [IngestCostEstimate]
+    /// One row per processable new session, newest first. Absent from older sidecars.
+    let sessions: [IngestSessionSummary]?
+    let skippedTrivialFiles: [IngestSessionFile]?
 }
 
 struct IngestSessionFile: Codable, Hashable, Sendable {
@@ -283,16 +364,81 @@ struct IngestSessionFile: Codable, Hashable, Sendable {
     let filePath: String
 }
 
+/// A new session the scan found, with enough metadata to pick it in a table.
+struct IngestSessionSummary: Codable, Identifiable, Hashable, Sendable {
+    var id: String { filePath }
+    let filePath: String
+    let source: String
+    let sessionId: String?
+    let title: String?
+    let cwd: String?
+    let gitBranch: String?
+    let firstTs: Double?
+    let lastTs: Double?
+    let mtimeMs: Double
+    let size: Int
+    let turnCount: Int?
+    let estimatedInputTokens: Int?
+
+    /// Last activity: the transcript's own timestamp, else the file's mtime.
+    var lastActive: Double { lastTs ?? mtimeMs }
+    var displayTitle: String {
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? (filePath as NSString).lastPathComponent : trimmed
+    }
+    /// Last path component of the working directory ("~" for home).
+    var project: String {
+        guard let cwd, !cwd.isEmpty else { return "—" }
+        if cwd == NSHomeDirectory() { return "~" }
+        return (cwd as NSString).lastPathComponent
+    }
+    var tokens: Int { estimatedInputTokens ?? size / 4 }
+    var turns: Int { turnCount ?? 0 }
+}
+
 /// `GET /ingest/status` response. `state` is
 /// `idle | running | done | failed | cancelled`.
 struct IngestStatus: Codable, Sendable {
     let state: String
+    var trigger: String? = nil
     let processed: Int
     let failed: Int
     let skipped: Int
     let total: Int
     let currentFile: String?
     let error: String?
+    var startedAt: Double? = nil
+    var finishedAt: Double? = nil
+    /// Digests saved by the current/last run (absent from older sidecars).
+    var saved: [IngestSavedItem]? = nil
+    var failures: [IngestFailureItem]? = nil
+    var costUsd: Double? = nil
+}
+
+struct IngestSavedItem: Codable, Identifiable, Hashable, Sendable {
+    var id: String { memoryId }
+    let filePath: String
+    let memoryId: String
+    let title: String
+}
+
+struct IngestFailureItem: Codable, Identifiable, Hashable, Sendable {
+    var id: String { filePath }
+    let filePath: String
+    let title: String?
+    let error: String
+}
+
+struct AutoIngestStatus: Decodable, Sendable {
+    let enabled: Bool
+    let intervalMinutes: Int
+    let since: Double?
+    let running: Bool
+    let nextRunAt: Double?
+    let lastRunAt: Double?
+    let lastSaved: Int?
+    let lastFailed: Int?
+    let lastError: String?
 }
 
 // MARK: - Memory hygiene (`/hygiene/*`)
@@ -305,6 +451,10 @@ struct HygieneClusterMember: Codable, Identifiable, Hashable, Sendable {
     let createdAt: Double
     let updatedAt: Double
     let contentLength: Int
+    let attachmentCount: Int?
+    /// First ~280 characters of the memory, whitespace-collapsed. Absent in
+    /// reports written by older sidecars.
+    let preview: String?
 
     var displayTitle: String { title.isEmpty ? "Untitled memory" : title }
 }
@@ -316,6 +466,7 @@ struct HygieneFinding: Codable, Hashable, Sendable {
     let supersededBy: String?
     let evidence: String?
     let confidence: String?
+    let bulkDeleteBlock: String?
 
     var isKeep: Bool { verdict == "keep" }
     var isHighConfidence: Bool { confidence == "high" }
@@ -374,6 +525,8 @@ struct HygieneStatus: Codable, Sendable {
     let failed: Int
     let total: Int
     let error: String?
+    var startedAt: Double? = nil
+    var finishedAt: Double? = nil
 }
 
 /// `GET /hygiene/report` envelope: last report (if any) plus judge models.

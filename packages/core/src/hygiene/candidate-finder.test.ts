@@ -2,8 +2,10 @@ import type { ParentVectorData } from '../memory/memory-store';
 import {
     DEFAULT_HYGIENE_THRESHOLD,
     MAX_CLUSTER_MEMBERS,
+    MEMBER_PREVIEW_CHARS,
     clusterIdFor,
     findCandidateClusters,
+    memberPreview,
 } from './candidate-finder';
 
 const DIM = 4;
@@ -175,5 +177,29 @@ describe('findCandidateClusters', () => {
         expect(clusters).toHaveLength(2);
         expect(clusters[0].similarity).toBeGreaterThanOrEqual(clusters[1].similarity);
         expect(clusters[0].members.map((m) => m.memoryId).sort()).toEqual(['exact-1', 'exact-2']);
+    });
+});
+
+describe('memberPreview', () => {
+    it('handles empty, whitespace-only and whitespace-heavy content', () => {
+        expect(memberPreview('')).toBe('');
+        expect(memberPreview(' \n\t \n ')).toBe('');
+        expect(memberPreview('  Use\n\n  pnpm\t\tbuild  ')).toBe('Use pnpm build');
+    });
+
+    it('caps long content at the preview length with an ellipsis', () => {
+        const preview = memberPreview(`${'word '.repeat(200)}`);
+        expect(preview.length).toBeLessThanOrEqual(MEMBER_PREVIEW_CHARS);
+        expect(preview.endsWith('…')).toBe(true);
+        expect(preview).not.toMatch(/\s{2}/);
+        expect(memberPreview('a'.repeat(MEMBER_PREVIEW_CHARS))).toBe('a'.repeat(MEMBER_PREVIEW_CHARS));
+    });
+
+    it('is set on cluster members', () => {
+        const clusters = findCandidateClusters([
+            { id: 'p', title: 'p', createdAt: 1, updatedAt: 2, fullContent: 'first\n\nbody', vectors: [[1, 0]] },
+            { id: 'q', title: 'q', createdAt: 1, updatedAt: 1, fullContent: '', vectors: [[1, 0]] },
+        ], 0.9);
+        expect(clusters[0].members.map((m) => m.preview)).toEqual(['first body', '']);
     });
 });

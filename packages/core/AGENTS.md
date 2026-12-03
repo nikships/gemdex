@@ -92,8 +92,18 @@
   or `error`. Readiness does not guarantee Haiku entitlement.
 - Reject CLI error envelopes, missing structured output, and model usage that
   indicates silent fallback. Default timeout is five minutes per call.
-  Ingest/hygiene managers use concurrency four and at most three total
-  attempts per session/cluster.
+  Ingest/hygiene managers use the digester/judge `concurrency` (default four)
+  and at most three total attempts per session/cluster.
+- `inference/structured-runner.ts` is the provider-neutral `StructuredRunner`.
+  `inference/openrouter.ts` implements it with plain `fetch`: strict
+  `json_schema` output (`toStrictJsonSchema` makes every property required, so
+  parsers treat `""`/`[]` as absent), `provider.require_parameters`, usage cost
+  (plus upstream cost for BYOK routing), timeout + AbortSignal, readable
+  401/402/429/5xx errors. Retries stay in the managers. `StructuredDigester` /
+  `StructuredJudge` take any runner and model id; `ClaudeCodeDigester` /
+  `ClusterJudge` extend them and still validate against `INFERENCE_MODELS`.
+  OpenRouter uses concurrency eight and `OPENROUTER_DEFAULT_MODEL`; its model
+  catalog keeps chat models with structured output and known prices.
 - `ingest/digester.ts` contains both `ClaudeCodeDigester` (local) and
   `SessionDigester` (server Gemini uploads). Keep shared cleaning, prompt,
   schema and `chat:<source>:<sessionId>` ids; do not route BYOI through Claude.

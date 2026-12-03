@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 function member(id: string) {
-    return { memoryId: id, title: id, createdAt: 1, updatedAt: 2, contentLength: 10 };
+    return { memoryId: id, title: id, createdAt: 1, updatedAt: 2, contentLength: 10, preview: `about ${id}` };
 }
 
 function cluster(clusterId: string, memberIds: string[]): HygieneCluster {
@@ -90,6 +90,14 @@ describe('HygieneReportStore', () => {
     it('recordDeleted is a no-op without a stored report', () => {
         store.recordDeleted(['x']);
         expect(store.getReport()).toBeUndefined();
+    });
+
+    it('loads reports written before member previews existed', () => {
+        const legacy = report([cluster('c1', ['a', 'b'])]);
+        for (const m of legacy.clusters[0].members) delete (m as Partial<typeof m>).preview;
+        fs.mkdirSync(path.dirname(store.reportPath), { recursive: true });
+        fs.writeFileSync(store.reportPath, JSON.stringify({ version: 1, report: legacy, dismissedClusterIds: [] }), 'utf8');
+        expect(store.getReport()!.clusters[0].members.map((m) => m.preview)).toEqual(['', '']);
     });
 
     it('throws on an unreadable file', () => {

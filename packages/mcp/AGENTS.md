@@ -15,7 +15,9 @@ inference, and shared data routes. Self-hosted agents use
 | `src/memory.ts` | `LocalMemoryBackend` with `MlxEmbedding` and legacy-index access |
 | `src/local-model.ts` | Shared CLI/sidecar install, status, migration orchestration |
 | `src/onboarding.ts` | Setup guidance returned before tool handlers when MLX is absent |
-| `src/cli-config.ts` | Local settings and custom ingest folders |
+| `src/cli-config.ts` | Local settings, custom ingest folders, saved inference provider/model |
+| `src/inference-settings.ts` | OpenRouter key (`.env`), key probe, cached model catalog; selected-provider models, pricing and digester shared by CLI and sidecar |
+| `src/auto-ingest.ts` | Sidecar-owned auto-ingest scheduler (`autoIngest` in `config.json`) |
 | `src/cli.ts` | `install`, `migrate`, `status`, `backfill-transcripts`, `ingest-history` |
 | `src/serve.ts` | Loopback auth, configuration, model jobs, ingestion/hygiene routes |
 
@@ -65,23 +67,29 @@ Do not treat Origin as a replacement for token authentication.
 | Method | Path | Token | Behavior |
 |--------|------|-------|----------|
 | GET | `/health` | no | `{ok:true}` |
-| GET | `/config` | no | `{configured, embedding, claudeCode}` |
-| POST | `/config/check` | no | Await a fresh Claude Code probe, return config |
+| GET | `/config` | no | `{configured, embedding, claudeCode, inference:{provider, status, message?, model}}` |
+| POST | `/config/check` | no | Await a fresh probe of the selected provider, return config |
 | GET | `/settings/embedding` | yes | Status, including `legacyMemories` when available |
 | POST | `/settings/embedding/install` | yes | Explicit async install, 202 |
 | POST | `/settings/embedding/migrate` | yes | Explicit async migration, 202 |
+| GET | `/settings/inference` | yes | Provider, readiness, effective model, pricing, concurrency, `claudeCode`, `openrouter` (key hint only) |
+| PUT | `/settings/inference` | yes | `{provider?, openrouterApiKey?, openrouterModel?}`; validates, then saves; 400 on rejected key/unknown model |
+| POST | `/settings/inference/test` | yes | One tiny structured call; `{ok, model, latencyMs, costUsd?}` or `{ok:false, error}`, always 200 |
+| GET | `/settings/inference/models` | yes | OpenRouter structured-output catalog (1 h cache), `defaultModel`; 502 when unreachable |
+| GET | `/settings/auto-ingest` | yes | [Auto-ingest](#auto-ingest) settings and scheduler state |
+| PUT | `/settings/auto-ingest` | yes | `{enabled?, intervalMinutes?, since?}`; 400 on invalid values, else the GET body |
 | GET | `/ingest/sources` | yes | Presets, custom folders, models, readiness |
 | POST / DELETE | `/ingest/folders` | yes | Add/remove `{path}` |
 | POST | `/ingest/scan` | yes | Scan `{sources}`, return estimate |
-| POST | `/ingest/start` | yes | Start `{sources, model?}` |
-| GET | `/ingest/status` | yes | Progress |
+| POST | `/ingest/start` | yes | Start `{sources, model?, files?, since?}`; intersect filters with new eligible files |
+| GET | `/ingest/status` | yes | Progress, with `trigger: manual \| auto` once a run has started |
 | POST | `/ingest/cancel` | yes | Cooperative cancel |
 | GET | `/hygiene/report` | yes | Report, models, pricing, readiness |
 | POST | `/hygiene/scan` | yes | Local clustering, optional `{threshold}` |
-| POST | `/hygiene/start` | yes | Judge clusters, optional `{model, threshold}` |
+| POST | `/hygiene/start` | yes | Judge clusters, optional `{model, threshold, clusterIds}` |
 | GET | `/hygiene/status` | yes | Progress |
 | POST | `/hygiene/cancel` | yes | Cooperative cancel |
-| POST | `/hygiene/apply` | yes | Delete human-approved `{ids}` |
+| POST | `/hygiene/apply` | yes | Delete human-approved `{ids, scannedAt?}`; desktop passes the report timestamp to verify findings, attachments and group member versions before each batch |
 | POST | `/hygiene/dismiss` | yes | Dismiss `{clusterIds}` |
 
 Poll `GET /settings/embedding` for install/migration jobs. Status is
@@ -91,9 +99,38 @@ returns 409; migration before installation returns 400.
 
 `configured` means the store is mounted, not that inference or migration is
 ready. Until installation, routes after model settings return
-`503 {needsInstall:true, error}`. Claude readiness is
-`checking | ready | missing | unauthenticated | error`; ingest/hygiene start
-returns 400 unless ready, and 409 for an already-running job.
+`503 {needsInstall:true, error}`; `/settings/inference*` stay available.
+Inference readiness follows the selected provider (`inference.provider`,
+default `claude-code`): Claude Code is
+`checking | ready | missing | unauthenticated | error`; OpenRouter is
+`checking | ready | needs-key | unauthenticated | error` from a `GET /api/v1/key`
+probe. Ingest/hygiene start returns 400 unless the selected provider is ready
+(and, for OpenRouter, a given `model` is in the catalog), and 409 for an
+already-running job. `models`, `pricingAsOf`, `ingestReady`/`hygieneReady` and
+scan `estimates` describe the selected provider's model. Their OpenRouter
+pricing waits at most `PRICING_CATALOG_TIMEOUT_MS` (3 s) for the catalog, then
+answers unpriced (empty OpenRouter `estimates`, no `pricing`) while the fetch
+continues and fills the cache; `/settings/inference/models` waits for it.
+
+### Auto-ingest
+
+`AutoIngestScheduler` (`src/auto-ingest.ts`) ingests new sessions on a timer.
+`config.json` holds `autoIngest: {enabled, intervalMinutes, since}`
+(interval a whole number 15–1440, default 60; `since` epoch ms). Enabling sets
+`since` to now unless the request gives one, so the backlog is never ingested.
+`GET|PUT /settings/auto-ingest` return
+`{enabled, intervalMinutes, since?, running, lastRunAt?, nextRunAt?, lastSaved?, lastFailed?, lastError?, pendingCount?}`;
+`pendingCount` (enabled only) describes the last check. Polling status must not scan folders or call the provider. Changing the inference provider or model disables the schedule.
+
+`runServe` arms the first tick 30 s after start (and `PUT` 30 s after
+enabling), then every interval. A tick skips while the shared
+`IngestManager` is running; otherwise it requires a mounted store and a ready
+provider (`requireInferenceReady`), scans every existing preset folder plus
+custom folders, keeps sessions with `lastTs ?? mtimeMs >= since`, and calls
+`run({folders, files, since, trigger:'auto'})`. Failures go to `lastError` and
+never throw; a manual start during an auto run gets the usual 409. Timers are
+`unref()`'d and stopped on shutdown; tests inject `autoIngestOptions`
+(clock, timers, folders) and must not rely on real time.
 
 Data routes delegate to core: `GET|POST /memories`,
 `GET|PUT|PATCH|DELETE /memories/:id`,
@@ -106,11 +143,18 @@ oversize is 413, invalid JSON 400.
 
 ## Inference and ingestion
 
-Local ingestion and hygiene use core's `ClaudeCodeRunner`, not an API-key
-client. Read [core instructions](../core/AGENTS.md#inference-and-ingestion)
-before changing process isolation, model selection, or readiness.
-`status` probes Claude Code; inject readiness and inference in tests rather
-than launching the user's CLI.
+Local ingestion and hygiene default to core's `ClaudeCodeRunner`. The
+sidecar can instead use `OpenRouterRunner` with the user's key: the provider
+and model live under `inference` in `config.json`, the key as
+`OPENROUTER_API_KEY` in `.env`; never return the key over HTTP. `serve.ts`
+injects provider-aware `createDigester`/`createJudge` into the managers. The
+CLI (`ingest-history`, `status`) uses the same saved provider through
+`inference-settings.ts`; with Claude Code selected its behavior is unchanged.
+Tests inject `checkClaudeCode` and `fetch` into `runCli`. Read
+[core instructions](../core/AGENTS.md#inference-and-ingestion) before changing
+process isolation, model selection, or readiness. Inject readiness, runners
+(`claudeCodeRunner`) and `fetch` in tests rather than launching the user's CLI
+or calling OpenRouter.
 
 History ingestion is permanently new-sessions-only. Changed ledger-known
 sessions appear in diagnostics but cannot be selected for digestion. No batch

@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { HygieneReport } from './types';
+import { HygieneCluster, HygieneReport } from './types';
 
 /** The on-disk hygiene file shape (`~/.gemdex/hygiene.json`). */
 interface HygieneFile {
@@ -34,7 +34,12 @@ export class HygieneReportStore {
                 || !Array.isArray(parsed.dismissedClusterIds)) {
                 throw new Error('unsupported format');
             }
-            return parsed as HygieneFile;
+            const file = parsed as HygieneFile;
+            // Reports written before member previews existed.
+            for (const cluster of file.report?.clusters ?? []) {
+                for (const member of cluster.members) member.preview ??= '';
+            }
+            return file;
         } catch (error) {
             throw new Error(`Unable to read ${this.reportPath}: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -44,9 +49,22 @@ export class HygieneReportStore {
         return this.load().report;
     }
 
+    /**
+     * Write a run's report. `report.deletedIds` is the run's snapshot from when
+     * it started; ids deleted and clusters dismissed since then (a human
+     * reviewing while the run continues) are kept and pruned from the run's
+     * clusters, so an incremental write never resurrects them.
+     */
     setReport(report: HygieneReport): void {
         const file = this.load();
-        file.report = report;
+        const dismissed = new Set(file.dismissedClusterIds);
+        const snapshot = new Set(report.deletedIds);
+        const deletedSince = (file.report?.deletedIds ?? []).filter((id) => !snapshot.has(id));
+        file.report = {
+            ...report,
+            deletedIds: [...report.deletedIds, ...deletedSince],
+            clusters: pruneDeleted(report.clusters.filter((c) => !dismissed.has(c.clusterId)), new Set(deletedSince)),
+        };
         this.write(file);
     }
 
@@ -76,19 +94,10 @@ export class HygieneReportStore {
         const file = this.load();
         const report = file.report;
         if (!report) return;
-        const deleted = new Set(ids);
         for (const id of ids) {
             if (!report.deletedIds.includes(id)) report.deletedIds.push(id);
         }
-        report.clusters = report.clusters
-            .map((cluster) => ({
-                ...cluster,
-                members: cluster.members.filter((m) => !deleted.has(m.memoryId)),
-                ...(cluster.findings !== undefined && {
-                    findings: cluster.findings.filter((f) => !deleted.has(f.memoryId)),
-                }),
-            }))
-            .filter((cluster) => cluster.members.length >= 2);
+        report.clusters = pruneDeleted(report.clusters, new Set(ids));
         this.write(file);
     }
 
@@ -98,4 +107,18 @@ export class HygieneReportStore {
         fs.writeFileSync(temporaryPath, `${JSON.stringify(file, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
         fs.renameSync(temporaryPath, this.reportPath);
     }
+}
+
+/** Strip deleted members/findings and drop clusters left with fewer than 2 members. */
+function pruneDeleted(clusters: HygieneCluster[], deleted: Set<string>): HygieneCluster[] {
+    if (deleted.size === 0) return clusters;
+    return clusters
+        .map((cluster) => ({
+            ...cluster,
+            members: cluster.members.filter((m) => !deleted.has(m.memoryId)),
+            ...(cluster.findings !== undefined && {
+                findings: cluster.findings.filter((f) => !deleted.has(f.memoryId)),
+            }),
+        }))
+        .filter((cluster) => cluster.members.length >= 2);
 }

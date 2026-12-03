@@ -5,11 +5,19 @@ import * as path from "node:path";
 import {
     checkClaudeCode,
     ClaudeCodeReadiness,
+    ClaudeCodeRunner,
+    ClusterJudge,
+    Digester,
+    FetchLike,
+    Judge,
+    OPENROUTER_CONCURRENCY,
+    OPENROUTER_DEFAULT_MODEL,
+    StructuredJudge,
+    StructuredRunner,
     DEFAULT_CLAUDE_MODEL,
     HygieneManager,
     HygieneReport,
-    INFERENCE_MODELS,
-    INFERENCE_PRICING_AS_OF,
+    IngestLedgerStore,
     IngestManager,
     IngestSourceFolder,
     LocalMemoryBackend,
@@ -27,11 +35,19 @@ import {
     readBody,
     sendJson,
 } from "gemdex-core";
-import { ClientConfigStore } from "./cli-config.js";
+import { ClientConfigStore, InferenceProvider } from "./cli-config.js";
 import { createConfig, GemdexConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
 import { createMemoryBackend, INSTALL_HINT } from "./memory.js";
 import { installLocalModel, localModelStatus, localModelStatusWithLegacy, LocalModelStatus, migrateLegacyMemories } from './local-model.js';
+import { AutoIngestDependencies, AutoIngestScheduler } from './auto-ingest.js';
+import {
+    createSelectedDigester,
+    InferenceStatus,
+    OpenRouterService,
+    selectedModels,
+    withSelectedEstimates,
+} from './inference-settings.js';
 
 /** Read a string field from a parsed JSON body, trimmed; '' when absent or non-string. */
 function trimmedString(value: unknown): string {
@@ -80,6 +96,16 @@ export interface ServeContext {
     /** Injectable probe for tests. */
     checkClaudeCode?: () => Promise<ClaudeCodeReadiness>;
     localModelJob?: LocalModelStatus;
+    /** OpenRouter settings, key probe and model catalog (created lazily). */
+    openRouter?: OpenRouterService;
+    /** Injectable fetch for OpenRouter calls (tests). */
+    fetch?: FetchLike;
+    /** Injectable Claude Code runner (tests); defaults to the real CLI. */
+    claudeCodeRunner?: StructuredRunner;
+    /** Auto-ingest scheduler (created lazily; its timer is armed by `runServe`). */
+    autoIngest?: AutoIngestScheduler;
+    /** Injectable clock/timers/folders for the auto-ingest scheduler (tests). */
+    autoIngestOptions?: Pick<AutoIngestDependencies, 'now' | 'setTimer' | 'clearTimer' | 'startupDelayMs' | 'minuteMs' | 'folders'>;
 }
 
 function modelInstalled(ctx: ServeContext): boolean {
@@ -116,17 +142,133 @@ function claudeState(ctx: ServeContext): ClaudeCodeState {
     return ctx.claudeCode ?? { status: 'checking' };
 }
 
-function claudeReady(ctx: ServeContext): boolean {
-    return claudeState(ctx).status === 'ready';
+function openRouter(ctx: ServeContext): OpenRouterService {
+    ctx.openRouter ??= new OpenRouterService(clientConfigStore(ctx), ctx.fetch ? { fetch: ctx.fetch } : {});
+    return ctx.openRouter;
 }
 
-function requireClaudeReady(ctx: ServeContext, feature: string): void {
+/** Parallel calls per provider; the managers default to four (Claude Code). */
+const CLAUDE_CODE_CONCURRENCY = 4;
+
+interface SelectedInference {
+    provider: InferenceProvider;
+    status: InferenceStatus;
+    message?: string;
+    /** Model ingestion and hygiene use when a request names none. */
+    model: string;
+}
+
+/** Readiness of the provider the user selected for ingestion and hygiene. */
+function selectedInference(ctx: ServeContext): SelectedInference {
+    const service = openRouter(ctx);
+    if (service.provider() === 'openrouter') {
+        const state = service.readinessState();
+        return { provider: 'openrouter', status: state.status, ...(state.message && { message: state.message }), model: service.model() };
+    }
+    const claude = claudeState(ctx);
+    return { provider: 'claude-code', status: claude.status, ...(claude.message && { message: claude.message }), model: DEFAULT_CLAUDE_MODEL };
+}
+
+function inferenceReady(ctx: ServeContext): boolean {
+    return selectedInference(ctx).status === 'ready';
+}
+
+/** Re-probe the selected provider and wait for the result. */
+function checkSelectedInference(ctx: ServeContext): Promise<void> {
+    return openRouter(ctx).provider() === 'openrouter' ? openRouter(ctx).check() : startClaudeCheck(ctx);
+}
+
+/** Throw a readable error unless the selected provider can run `feature` with `model`. */
+async function requireInferenceReady(ctx: ServeContext, feature: string, model: string | undefined): Promise<void> {
+    let selected = selectedInference(ctx);
+    if (selected.provider === 'openrouter' && selected.status === 'checking') {
+        // The key probe is a fast GET; wait for it rather than bouncing the request.
+        await openRouter(ctx).check();
+        selected = selectedInference(ctx);
+    }
+    if (selected.provider === 'openrouter') {
+        if (selected.status === 'checking') {
+            throw new Error(`${feature} is waiting for the OpenRouter key check to finish. Try again in a moment.`);
+        }
+        if (selected.status === 'needs-key') {
+            throw new Error(`${feature} needs an OpenRouter API key. Add one in Settings.`);
+        }
+        if (selected.status !== 'ready') {
+            throw new Error(`${feature} cannot use OpenRouter. ${selected.message ?? `OpenRouter status: ${selected.status}.`}`);
+        }
+        if (model) await openRouter(ctx).assertKnownModel(model);
+        return;
+    }
     const state = claudeState(ctx);
     if (state.status === 'ready') return;
     if (state.status === 'checking') {
         throw new Error(`${feature} is waiting for the Claude Code check to finish. Try again in a moment.`);
     }
     throw new Error(`${feature} needs Claude Code. ${state.message ?? `Claude Code status: ${state.status}.`}`);
+}
+
+/** Digester for the selected provider; the managers call this when a run starts. */
+function createDigester(ctx: ServeContext, model: string | undefined): Digester {
+    return createSelectedDigester(openRouter(ctx), model, ctx.claudeCodeRunner);
+}
+
+/** Judge for the selected provider; the managers call this when a run starts. */
+function createJudge(ctx: ServeContext, model: string | undefined): Judge {
+    const service = openRouter(ctx);
+    if (service.provider() === 'openrouter') {
+        return new StructuredJudge({ runner: service.runner(), model: model ?? service.model(), concurrency: OPENROUTER_CONCURRENCY });
+    }
+    return new ClusterJudge({ model, ...(ctx.claudeCodeRunner && { runner: ctx.claudeCodeRunner }) });
+}
+
+/** `GET|PUT /settings/inference` response. */
+async function inferenceSettingsSummary(ctx: ServeContext): Promise<unknown> {
+    const selected = selectedInference(ctx);
+    const { models, priced } = await selectedModels(openRouter(ctx));
+    const active = models.find((entry) => entry.model === selected.model);
+    return {
+        provider: selected.provider,
+        status: selected.status,
+        ...(selected.message && { message: selected.message }),
+        model: selected.model,
+        ...(priced && active && { pricing: { inputUsdPerMTok: active.inputUsdPerMTok, outputUsdPerMTok: active.outputUsdPerMTok } }),
+        concurrency: selected.provider === 'openrouter' ? OPENROUTER_CONCURRENCY : CLAUDE_CODE_CONCURRENCY,
+        claudeCode: claudeState(ctx),
+        openrouter: openRouter(ctx).summary(),
+    };
+}
+
+const CONNECTION_TEST_SCHEMA = {
+    type: 'object',
+    properties: { ok: { type: 'boolean' } },
+    required: ['ok'],
+};
+
+/** One tiny real structured call on the selected provider; never throws. */
+async function testInference(ctx: ServeContext): Promise<unknown> {
+    const selected = selectedInference(ctx);
+    const started = Date.now();
+    try {
+        const runner: StructuredRunner = selected.provider === 'openrouter'
+            ? openRouter(ctx).runner()
+            : ctx.claudeCodeRunner ?? new ClaudeCodeRunner();
+        const result = await runner.runStructured({
+            systemPrompt: 'You are a connection test. Reply with {"ok": true}.',
+            prompt: 'Connection test.',
+            schema: CONNECTION_TEST_SCHEMA,
+            schemaName: 'connection_test',
+            model: selected.model,
+            timeoutMs: 60_000,
+        });
+        return {
+            ok: true,
+            model: result.models[0] ?? selected.model,
+            latencyMs: Date.now() - started,
+            ...(result.costUsd !== undefined && { costUsd: result.costUsd }),
+        };
+    } catch (error) {
+        return { ok: false, error: errorMessage(error) };
+    }
 }
 
 function embeddingStatus(ctx: ServeContext): LocalModelStatus {
@@ -137,6 +279,8 @@ interface DesktopConfigSummary {
     configured: boolean;
     embedding: LocalModelStatus;
     claudeCode: ClaudeCodeState;
+    /** Readiness of the selected ingestion/hygiene provider. */
+    inference: SelectedInference;
 }
 
 function configSummary(ctx: ServeContext): DesktopConfigSummary {
@@ -144,16 +288,35 @@ function configSummary(ctx: ServeContext): DesktopConfigSummary {
         configured: ctx.store !== null,
         embedding: embeddingStatus(ctx),
         claudeCode: claudeState(ctx),
+        inference: selectedInference(ctx),
     };
 }
 
 function ingestManager(ctx: ServeContext): IngestManager {
-    ctx.ingestManager ??= new IngestManager();
+    ctx.ingestManager ??= new IngestManager({
+        ledger: new IngestLedgerStore({ rootDir: clientConfigStore(ctx).rootDir }),
+        createDigester: (model) => createDigester(ctx, model),
+    });
     return ctx.ingestManager;
 }
 
+function autoIngest(ctx: ServeContext): AutoIngestScheduler {
+    ctx.autoIngest ??= new AutoIngestScheduler({
+        configStore: clientConfigStore(ctx),
+        manager: () => ingestManager(ctx),
+        target: () => ctx.store,
+        ensureReady: async () => {
+            // Recover from an offline startup or expired login without needing the app's Check Again button.
+            await checkSelectedInference(ctx);
+            await requireInferenceReady(ctx, 'Auto-ingest', undefined);
+        },
+        ...ctx.autoIngestOptions,
+    });
+    return ctx.autoIngest;
+}
+
 function hygieneManager(ctx: ServeContext): HygieneManager {
-    ctx.hygieneManager ??= new HygieneManager();
+    ctx.hygieneManager ??= new HygieneManager({ createJudge: (model) => createJudge(ctx, model) });
     return ctx.hygieneManager;
 }
 
@@ -164,22 +327,13 @@ function localStore(ctx: ServeContext): MemoryStore {
     return ctx.store.getStore();
 }
 
-function inferenceModels(): unknown[] {
-    return Object.entries(INFERENCE_MODELS).map(([model, info]) => ({
-        model,
-        description: info.description,
-        inputUsdPerMTok: info.inputUsdPerMTok,
-        outputUsdPerMTok: info.outputUsdPerMTok,
-        isDefault: model === DEFAULT_CLAUDE_MODEL,
-    }));
-}
-
-function hygieneReportSummary(ctx: ServeContext): { report: HygieneReport | null; models: unknown[]; pricingAsOf: string; hygieneReady: boolean } {
+async function hygieneReportSummary(ctx: ServeContext): Promise<{ report: HygieneReport | null; models: unknown[]; pricingAsOf: string; hygieneReady: boolean }> {
+    const { models, pricingAsOf } = await selectedModels(openRouter(ctx));
     return {
         report: hygieneManager(ctx).getReport(),
-        models: inferenceModels(),
-        pricingAsOf: INFERENCE_PRICING_AS_OF,
-        hygieneReady: claudeReady(ctx),
+        models,
+        pricingAsOf,
+        hygieneReady: inferenceReady(ctx),
     };
 }
 
@@ -235,16 +389,17 @@ function folderSummary(folder: IngestSourceFolder): { source: string; path: stri
     };
 }
 
-function ingestSourcesSummary(ctx: ServeContext): unknown {
+async function ingestSourcesSummary(ctx: ServeContext): Promise<unknown> {
     const configStore = clientConfigStore(ctx);
+    const { models, pricingAsOf } = await selectedModels(openRouter(ctx));
     return {
         presets: [claudePresetFolder(), factoryPresetFolder(), codexPresetFolder(), antigravityPresetFolder()]
             .map(folderSummary),
         customFolders: configStore.listIngestFolders()
             .map((folderPath) => folderSummary({ source: 'custom', path: folderPath })),
-        models: inferenceModels(),
-        pricingAsOf: INFERENCE_PRICING_AS_OF,
-        ingestReady: claudeReady(ctx),
+        models,
+        pricingAsOf,
+        ingestReady: inferenceReady(ctx),
         claudeCode: claudeState(ctx),
     };
 }
@@ -364,7 +519,7 @@ export function createServer(ctx: ServeContext): http.Server {
             }
 
             if (method === 'POST' && pathname === '/config/check') {
-                await startClaudeCheck(ctx);
+                await checkSelectedInference(ctx);
                 sendJson(res, 200, configSummary(ctx), corsHeaders);
                 return;
             }
@@ -418,13 +573,70 @@ export function createServer(ctx: ServeContext): http.Server {
                 return;
             }
 
+            if (pathname === '/settings/inference' && method === 'GET') {
+                sendJson(res, 200, await inferenceSettingsSummary(ctx), corsHeaders);
+                return;
+            }
+            if (pathname === '/settings/inference' && method === 'PUT') {
+                const body = await readBody(req);
+                if (ctx.ingestManager?.isRunning() || ctx.hygieneManager?.isRunning()) {
+                    sendJson(res, 409, { error: 'Wait for the current ingestion or analysis to finish before changing AI settings.' }, corsHeaders);
+                    return;
+                }
+                try {
+                    const service = openRouter(ctx);
+                    const provider = service.provider();
+                    const model = service.model();
+                    await service.update(body ?? {});
+                    if ((service.provider() !== provider || service.model() !== model) && autoIngest(ctx).settings().enabled) {
+                        autoIngest(ctx).update({ enabled: false });
+                    }
+                } catch (error) {
+                    sendJson(res, 400, { error: errorMessage(error) }, corsHeaders);
+                    return;
+                }
+                sendJson(res, 200, await inferenceSettingsSummary(ctx), corsHeaders);
+                return;
+            }
+            if (pathname === '/settings/inference/test' && method === 'POST') {
+                sendJson(res, 200, await testInference(ctx), corsHeaders);
+                return;
+            }
+            if (pathname === '/settings/auto-ingest' && method === 'GET') {
+                sendJson(res, 200, autoIngest(ctx).status(), corsHeaders);
+                return;
+            }
+            if (pathname === '/settings/auto-ingest' && method === 'PUT') {
+                const body = await readBody(req);
+                try {
+                    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+                        throw new Error('Expected a JSON object.');
+                    }
+                    autoIngest(ctx).update(body);
+                } catch (error) {
+                    sendJson(res, 400, { error: errorMessage(error) }, corsHeaders);
+                    return;
+                }
+                sendJson(res, 200, autoIngest(ctx).status(), corsHeaders);
+                return;
+            }
+            if (pathname === '/settings/inference/models' && method === 'GET') {
+                try {
+                    const catalog = await openRouter(ctx).models();
+                    sendJson(res, 200, { ...catalog, defaultModel: OPENROUTER_DEFAULT_MODEL }, corsHeaders);
+                } catch (error) {
+                    sendJson(res, 502, { error: errorMessage(error) }, corsHeaders);
+                }
+                return;
+            }
+
             if (ctx.store === null) {
                 sendJson(res, 503, { error: INSTALL_HINT, needsInstall: true }, corsHeaders);
                 return;
             }
 
             if (method === 'GET' && pathname === '/ingest/sources') {
-                sendJson(res, 200, ingestSourcesSummary(ctx), corsHeaders);
+                sendJson(res, 200, await ingestSourcesSummary(ctx), corsHeaders);
                 return;
             }
 
@@ -434,7 +646,7 @@ export function createServer(ctx: ServeContext): http.Server {
                 try {
                     if (!folderPath) throw new Error("'path' is required");
                     clientConfigStore(ctx).addIngestFolder(folderPath);
-                    sendJson(res, 200, ingestSourcesSummary(ctx), corsHeaders);
+                    sendJson(res, 200, await ingestSourcesSummary(ctx), corsHeaders);
                 } catch (error) {
                     sendJson(res, 400, { error: errorMessage(error) }, corsHeaders);
                 }
@@ -449,7 +661,7 @@ export function createServer(ctx: ServeContext): http.Server {
                     return;
                 }
                 clientConfigStore(ctx).removeIngestFolder(folderPath);
-                sendJson(res, 200, ingestSourcesSummary(ctx), corsHeaders);
+                sendJson(res, 200, await ingestSourcesSummary(ctx), corsHeaders);
                 return;
             }
 
@@ -457,7 +669,7 @@ export function createServer(ctx: ServeContext): http.Server {
                 const body = await readBody(req);
                 try {
                     const folders = resolveIngestFolders(ctx, body?.sources);
-                    sendJson(res, 200, ingestManager(ctx).scan(folders), corsHeaders);
+                    sendJson(res, 200, await withSelectedEstimates(openRouter(ctx), await ingestManager(ctx).scan(folders)), corsHeaders);
                 } catch (error) {
                     sendJson(res, 400, { error: errorMessage(error) }, corsHeaders);
                 }
@@ -470,16 +682,26 @@ export function createServer(ctx: ServeContext): http.Server {
                     const folders = resolveIngestFolders(ctx, body?.sources);
                     const model = trimmedString(body?.model) || undefined;
                     const manager = ingestManager(ctx);
-                    requireClaudeReady(ctx, 'Chat-history ingestion');
+                    await requireInferenceReady(ctx, 'Chat-history ingestion', model);
                     if (manager.isRunning()) {
                         sendJson(res, 409, { error: 'An ingestion run is already in progress.' }, corsHeaders);
                         return;
                     }
-                    const store = ctx.store;
-                    // Fire and forget: the run is polled via GET /ingest/status.
-                    // Errors are captured in the manager's progress state.
-                    void manager.run({ folders, model }, store).catch(() => undefined);
-                    sendJson(res, 200, { started: true }, corsHeaders);
+                    const files = body?.files === undefined ? undefined : stringArray(body.files, 'files');
+                    if (files?.some((filePath) => !path.isAbsolute(filePath))) {
+                        throw new Error("'files' must contain absolute paths.");
+                    }
+                    if (body?.since !== undefined && (typeof body.since !== 'number' || !Number.isFinite(body.since))) {
+                        throw new Error("'since' must be epoch milliseconds.");
+                    }
+                    const since = body?.since as number | undefined;
+                    // start() selects sessions before answering and rejects
+                    // when `files`/`since` leave nothing eligible (400). The
+                    // run itself is polled via GET /ingest/status; its errors
+                    // are captured in the manager's progress state.
+                    const { total, done } = await manager.start({ folders, model, files, since }, ctx.store);
+                    void done.catch(() => undefined);
+                    sendJson(res, 200, { started: true, total }, corsHeaders);
                 } catch (error) {
                     sendJson(res, 400, { error: errorMessage(error) }, corsHeaders);
                 }
@@ -503,7 +725,7 @@ export function createServer(ctx: ServeContext): http.Server {
             }
 
             if (method === 'GET' && pathname === '/hygiene/report') {
-                sendJson(res, 200, hygieneReportSummary(ctx), corsHeaders);
+                sendJson(res, 200, await hygieneReportSummary(ctx), corsHeaders);
                 return;
             }
 
@@ -511,7 +733,7 @@ export function createServer(ctx: ServeContext): http.Server {
                 const body = await readBody(req);
                 try {
                     const threshold = typeof body?.threshold === 'number' ? body.threshold : undefined;
-                    sendJson(res, 200, await hygieneManager(ctx).scan(localStore(ctx), threshold), corsHeaders);
+                    sendJson(res, 200, await withSelectedEstimates(openRouter(ctx), await hygieneManager(ctx).scan(localStore(ctx), threshold)), corsHeaders);
                 } catch (error) {
                     sendJson(res, 400, { error: errorMessage(error) }, corsHeaders);
                 }
@@ -525,15 +747,19 @@ export function createServer(ctx: ServeContext): http.Server {
                     const threshold = typeof body?.threshold === 'number' ? body.threshold : undefined;
                     const manager = hygieneManager(ctx);
                     const store = localStore(ctx);
-                    requireClaudeReady(ctx, 'Memory hygiene');
+                    await requireInferenceReady(ctx, 'Memory hygiene', model);
                     if (manager.isRunning()) {
                         sendJson(res, 409, { error: 'A hygiene run is already in progress.' }, corsHeaders);
                         return;
                     }
-                    // Fire and forget: the run is polled via GET /hygiene/status.
-                    // Errors are captured in the manager's progress state.
-                    void manager.run({ model, threshold }, store).catch(() => undefined);
-                    sendJson(res, 200, { started: true }, corsHeaders);
+                    const clusterIds = body?.clusterIds === undefined ? undefined : stringArray(body.clusterIds, 'clusterIds');
+                    // start() derives clusters before answering, so an empty
+                    // `clusterIds` selection is a 400. The run is polled via
+                    // GET /hygiene/status (findings appear in GET /hygiene/report
+                    // as they are judged); its errors are captured in progress.
+                    const { total, done } = await manager.start({ model, threshold, clusterIds }, store);
+                    void done.catch(() => undefined);
+                    sendJson(res, 200, { started: true, total }, corsHeaders);
                 } catch (error) {
                     sendJson(res, 400, { error: errorMessage(error) }, corsHeaders);
                 }
@@ -564,7 +790,8 @@ export function createServer(ctx: ServeContext): http.Server {
                 const body = await readBody(req);
                 try {
                     const ids = stringArray(body?.ids, 'ids');
-                    sendJson(res, 200, await hygieneManager(ctx).apply(ids, ctx.store), corsHeaders);
+                    if (body.scannedAt !== undefined && typeof body.scannedAt !== 'number') throw new Error("'scannedAt' must be the report timestamp.");
+                    sendJson(res, 200, await hygieneManager(ctx).apply(ids, ctx.store, body.scannedAt), corsHeaders);
                 } catch (error) {
                     sendJson(res, 400, { error: errorMessage(error) }, corsHeaders);
                 }
@@ -644,8 +871,16 @@ export async function runServe(args: string[]): Promise<void> {
         });
     });
 
+    // Arms the first scheduled check (~30 s) when auto-ingest is enabled.
+    try {
+        autoIngest(ctx).start();
+    } catch (error) {
+        console.error(`[serve] auto-ingest not started: ${errorMessage(error)}`);
+    }
+
     const shutdown = () => {
         console.error('[serve] shutting down sidecar...');
+        ctx.autoIngest?.stop();
         server.close(() => process.exit(0));
         // Force-exit if close hangs on keep-alive sockets.
         setTimeout(() => process.exit(0), 1000).unref();

@@ -24,6 +24,9 @@ export interface LanceDBConfig {
 const DEFAULT_LIMIT = 10;
 const DEFAULT_RRF_K = 60;
 
+/** Tail of the in-process writer queue per lock path (shared across instances on one store). */
+const processWriteQueues = new Map<string, Promise<void>>();
+
 // LanceDB's SQL parser (DataFusion) lowercases unquoted identifiers, so a
 // filter like `relativePath == 'x'` fails with "No field named relativepath".
 // Double-quoted identifiers also collide with string-literal matching in some
@@ -85,8 +88,24 @@ export class LanceDBVectorDatabase implements VectorDatabase {
         return this.connectionPromise;
     }
 
+    /**
+     * Writers in this process (e.g. concurrent ingest digests) queue for the
+     * lock; the directory lock below only refuses writers in other processes.
+     */
     async withMemoryWriteLock<T>(operation: () => Promise<T>): Promise<T> {
         const lock = path.join(this.config.uri!, '.gemdex-memory-write.lock');
+        const previous = processWriteQueues.get(lock) ?? Promise.resolve();
+        const run = previous.then(() => this.withDirectoryLock(lock, operation));
+        const tail = run.then(() => undefined, () => undefined);
+        processWriteQueues.set(lock, tail);
+        try {
+            return await run;
+        } finally {
+            if (processWriteQueues.get(lock) === tail) processWriteQueues.delete(lock);
+        }
+    }
+
+    private async withDirectoryLock<T>(lock: string, operation: () => Promise<T>): Promise<T> {
         try {
             await fs.promises.mkdir(lock);
         } catch (error) {

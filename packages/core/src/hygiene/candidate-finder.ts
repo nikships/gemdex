@@ -157,6 +157,17 @@ export function findCandidateClusters(
     return clusters.sort((a, b) => b.similarity - a.similarity);
 }
 
+/** Length of a cluster member's content preview. */
+export const MEMBER_PREVIEW_CHARS = 280;
+
+/** First {@link MEMBER_PREVIEW_CHARS} characters of content, whitespace-collapsed. */
+export function memberPreview(content: string): string {
+    // Collapse only a bounded head: memory bodies can be very large.
+    const collapsed = content.slice(0, MEMBER_PREVIEW_CHARS * 32).replace(/\s+/g, ' ').trim();
+    if (collapsed.length <= MEMBER_PREVIEW_CHARS) return collapsed;
+    return `${collapsed.slice(0, MEMBER_PREVIEW_CHARS - 1).trimEnd()}…`;
+}
+
 function toMember(parent: ParentVectorData): HygieneClusterMember {
     return {
         memoryId: parent.id,
@@ -164,5 +175,7 @@ function toMember(parent: ParentVectorData): HygieneClusterMember {
         createdAt: parent.createdAt,
         updatedAt: parent.updatedAt,
         contentLength: parent.fullContent.length,
+        attachmentCount: parent.attachmentCount ?? 0,
+        preview: memberPreview(parent.fullContent),
     };
 }

@@ -191,6 +191,46 @@ describe('HygieneManager.run', () => {
 });
 
 describe('HygieneManager.apply', () => {
+    it('protects an unseen tail and a missing keeper without blocking a fully compared duplicate', async () => {
+        const parents = ['retained', 'truncated', 'orphan', 'safe'].map((id, i) => ({
+            ...parent(id, 0, 4000 - i), fullContent: 'a'.repeat(id === 'truncated' ? 8001 : 8000),
+        }));
+        const judge = fakeJudge(jest.fn(async (members: JudgeMemberInput[]) => members.map(({ memoryId }) => ({
+            memoryId, confidence: 'high', verdict: memoryId === 'retained' ? 'keep' : 'duplicate',
+            supersededBy: memoryId === 'orphan' ? 'missing-id' : 'retained',
+        }))));
+        const mgr = manager(judge);
+        await mgr.run({}, fakeStore(parents));
+        const report = mgr.getReport()!;
+        const blocked = report.clusters[0].findings!.filter((f) => f.bulkDeleteBlock).map((f) => f.memoryId);
+        expect(blocked).toEqual(['truncated', 'orphan']);
+        const backend = fakeBackend();
+        backend.get = async (id) => {
+            const p = parents.find((p) => p.id === id)!;
+            return { ...p, content: p.fullContent, attachments: [] };
+        };
+        for (const id of blocked) await expect(mgr.apply([id, 'safe'], backend, report.scannedAt)).rejects.toThrow(/Only suggested/);
+        await mgr.apply(['safe'], backend, report.scannedAt);
+        expect(backend.deleted).toEqual(['safe']);
+    });
+
+    it('refuses a reviewed batch if the report, a keeper, or an attachment makes it unsafe', async () => {
+        const mgr = manager();
+        await mgr.run({}, fakeStore());
+        const stamp = mgr.getReport()!.scannedAt;
+        const backend = fakeBackend();
+        const memories = PARENTS.map((p) => ({ ...p, content: p.fullContent, attachments: [] }));
+        backend.get = async (id) => memories.find((m) => m.id === id) ?? null;
+        await expect(mgr.apply(['dup-old'], backend, stamp - 1)).rejects.toThrow(/analysis changed/);
+        await expect(mgr.apply(['dup-old', 'dup-new'], backend, stamp)).rejects.toThrow(/Only suggested/);
+        memories[0].updatedAt++;
+        await expect(mgr.apply(['dup-old'], backend, stamp)).rejects.toThrow(/memory in this group changed/);
+        memories[0].updatedAt--;
+        backend.get = async (id) => ({ ...memories.find((m) => m.id === id)!, attachments: id === 'dup-old' ? [{ id: 'transcript', kind: 'file', mimeType: 'text/plain', byteLength: 200 }] : [] });
+        await expect(mgr.apply(['dup-old'], backend, stamp)).rejects.toThrow(/text-only/);
+        expect(backend.deleted).toEqual([]);
+    });
+
     it('deletes via the backend and records into the report', async () => {
         const mgr = manager();
         await mgr.run({}, fakeStore());
@@ -225,5 +265,133 @@ describe('HygieneManager.dismiss', () => {
         const rescan = await mgr.scan(fakeStore());
         expect(rescan.clusters).toHaveLength(0);
         expect(rescan.dismissedCount).toBe(1);
+    });
+});
+
+describe('HygieneManager incremental runs', () => {
+    const TWO_CLUSTERS = [
+        parent('a1', 0, 1_000), parent('a2', 0, 2_000),
+        parent('b1', 1, 1_000), parent('b2', 1, 2_000),
+    ];
+
+    it('persists judged findings mid-run; unjudged clusters have neither findings nor error', async () => {
+        const gates = new Map<string, () => void>();
+        const judge = fakeJudge(jest.fn((members: JudgeMemberInput[]) => new Promise<HygieneFinding[]>((resolve) => {
+            gates.set(members[0].memoryId, () => resolve(members.map((m) => ({
+                memoryId: m.memoryId, verdict: 'keep', confidence: 'low',
+            }))));
+        })));
+        const mgr = new HygieneManager({ reportStore, createJudge: () => ({ ...judge, concurrency: 2 }) });
+        const { total, done } = await mgr.start({}, fakeStore(TWO_CLUSTERS));
+        expect(total).toBe(2);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        // Started: every cluster listed, none judged, no judgedAt yet.
+        let report = reportStore.getReport()!;
+        expect(report.judgedAt).toBeUndefined();
+        expect(report.clusters).toHaveLength(2);
+        expect(report.clusters.every((c) => c.findings === undefined && c.error === undefined)).toBe(true);
+        expect(mgr.getProgress()).toMatchObject({ state: 'running', startedAt: expect.any(Number) });
+
+        gates.get('a2')!();
+        await new Promise((resolve) => setImmediate(resolve));
+        report = reportStore.getReport()!;
+        const byFirst = new Map(report.clusters.map((c) => [c.members[0].memoryId, c]));
+        expect(byFirst.get('a2')!.findings).toHaveLength(2);
+        expect(byFirst.get('b2')!.findings).toBeUndefined();
+        expect(byFirst.get('b2')!.error).toBeUndefined();
+
+        // A human dismisses the judged cluster while the run continues.
+        mgr.dismiss([byFirst.get('a2')!.clusterId]);
+        gates.get('b2')!();
+        const progress = await done;
+        expect(progress.state).toBe('done');
+        expect(progress.finishedAt).toBeGreaterThanOrEqual(progress.startedAt!);
+        report = reportStore.getReport()!;
+        expect(report.judgedAt).toEqual(expect.any(Number));
+        expect(report.clusters.map((c) => c.members[0].memoryId)).toEqual(['b2']);
+        expect(report.clusters[0].findings).toHaveLength(2);
+    });
+
+    it('keeps ids deleted mid-run out of the final report', async () => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const judge = fakeJudge(jest.fn(async (members: JudgeMemberInput[]) => {
+            await gate;
+            return members.map((m) => ({ memoryId: m.memoryId, verdict: 'keep' as const, confidence: 'low' as const }));
+        }));
+        const mgr = manager(judge);
+        const { done } = await mgr.start({}, fakeStore(TWO_CLUSTERS));
+        await mgr.apply(['a1'], fakeBackend());
+        release();
+        await done;
+        const report = reportStore.getReport()!;
+        expect(report.deletedIds).toEqual(['a1']);
+        expect(report.clusters.map((c) => c.members.map((m) => m.memoryId))).toEqual([['b2', 'b1']]);
+    });
+
+    it('judges only requested clusters and keeps prior findings for the rest', async () => {
+        const judgeFn = jest.fn(async (members: JudgeMemberInput[]): Promise<HygieneFinding[]> =>
+            members.map((m) => ({ memoryId: m.memoryId, verdict: 'keep', confidence: 'low' })));
+        const mgr = manager(fakeJudge(judgeFn));
+        await mgr.run({}, fakeStore(TWO_CLUSTERS));
+        expect(judgeFn).toHaveBeenCalledTimes(2);
+        const bId = clusterIdFor(['b1', 'b2']);
+
+        const progress = await mgr.run({ clusterIds: [bId, 'stale-id'] }, fakeStore(TWO_CLUSTERS));
+        expect(progress.total).toBe(1);
+        expect(judgeFn).toHaveBeenCalledTimes(3);
+        expect(judgeFn.mock.calls[2][0].map((m) => m.memoryId)).toEqual(['b2', 'b1']);
+        const report = reportStore.getReport()!;
+        expect(report.clusters).toHaveLength(2);
+        expect(report.clusters.every((c) => c.findings?.length === 2)).toBe(true);
+    });
+
+    it('rejects clusterIds that match no live cluster without starting', async () => {
+        const mgr = manager();
+        await expect(mgr.start({ clusterIds: ['nope'] }, fakeStore())).rejects.toThrow(/None of the 1 requested cluster/);
+        expect(mgr.isRunning()).toBe(false);
+        expect(mgr.getProgress().state).toBe('idle');
+        expect(reportStore.getReport()).toBeUndefined();
+    });
+
+    it('keeps partial findings when cancelled', async () => {
+        let mgr!: HygieneManager;
+        const judge = fakeJudge(jest.fn(async (members: JudgeMemberInput[]): Promise<HygieneFinding[]> => {
+            mgr.cancel();
+            return members.map((m) => ({ memoryId: m.memoryId, verdict: 'keep', confidence: 'low' }));
+        }));
+        mgr = new HygieneManager({ reportStore, createJudge: () => ({ ...judge, concurrency: 1 }) });
+        const progress = await mgr.run({}, fakeStore(TWO_CLUSTERS));
+        expect(progress.state).toBe('cancelled');
+        const report = reportStore.getReport()!;
+        expect(report.clusters.filter((c) => c.findings !== undefined)).toHaveLength(1);
+        expect(report.clusters.filter((c) => c.findings === undefined && c.error === undefined)).toHaveLength(1);
+    });
+});
+
+describe('HygieneManager.dismiss in bulk', () => {
+    it('dismisses 150 clusters at once and prunes them from the stored report', async () => {
+        const parents: ParentVectorData[] = [];
+        for (let i = 0; i < 160; i++) {
+            const vec = [Math.cos(i), Math.sin(i), Math.cos(i * 7), Math.sin(i * 7)];
+            for (const suffix of ['x', 'y']) {
+                parents.push({
+                    id: `m${i}${suffix}`, title: `m${i}${suffix}`, createdAt: 1, updatedAt: suffix === 'x' ? 2 : 1,
+                    fullContent: `memory ${i}`, vectors: [vec],
+                });
+            }
+        }
+        const mgr = manager();
+        const scan = await mgr.scan(fakeStore(parents), 0.999999);
+        expect(scan.clusters).toHaveLength(160);
+        await mgr.run({ threshold: 0.999999 }, fakeStore(parents));
+        const ids = scan.clusters.slice(0, 150).map((c) => c.clusterId);
+        mgr.dismiss(ids);
+        expect(reportStore.getReport()!.clusters).toHaveLength(10);
+        expect(reportStore.getDismissed().size).toBe(150);
+        const rescan = await mgr.scan(fakeStore(parents), 0.999999);
+        expect(rescan.clusters).toHaveLength(10);
+        expect(rescan.dismissedCount).toBe(150);
     });
 });

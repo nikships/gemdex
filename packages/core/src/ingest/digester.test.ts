@@ -4,6 +4,7 @@ import {
     DIGEST_RESPONSE_SCHEMA,
     GEMINI_DIGEST_MODEL,
     SessionDigester,
+    StructuredDigester,
     memoryIdForSession,
     parseDigestOutput,
     parseDigestResponse,
@@ -257,5 +258,21 @@ describe('ClaudeCodeDigester', () => {
         const runner = { runStructured: jest.fn(async () => { throw new Error('Claude Code call timed out'); }) };
         await expect(new ClaudeCodeDigester({ runner: runner as unknown as ClaudeCodeRunner }).digest(session))
             .rejects.toThrow(/timed out/);
+    });
+    it('leaves concurrency to the ingest manager default', () => {
+        expect(new ClaudeCodeDigester({ runner: fakeRunner({}).runner }).concurrency).toBeUndefined();
+    });
+
+    it('StructuredDigester passes any provider model through and names the schema', async () => {
+        const runStructured = jest.fn(async () => ({ output: { title: 'T', what_was_done: 'W' }, models: ['x/y'] }));
+        const digester = new StructuredDigester({ runner: { runStructured }, model: 'google/gemini-3.5-flash-lite', concurrency: 8 });
+        expect(digester.model).toBe('google/gemini-3.5-flash-lite');
+        expect(digester.concurrency).toBe(8);
+        expect((await digester.digest(session)).title).toBe('T');
+        const request = (runStructured.mock.calls[0] as unknown[])[0] as ClaudeStructuredRequest;
+        expect(request.model).toBe('google/gemini-3.5-flash-lite');
+        expect(request.schema).toBe(DIGEST_RESPONSE_SCHEMA);
+        expect(request.schemaName).toBe('session_digest');
+        expect(request.prompt).toBe(buildDigestPrompt(session));
     });
 });

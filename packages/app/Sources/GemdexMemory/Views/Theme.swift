@@ -201,6 +201,18 @@ struct BrandButtonStyle: ButtonStyle {
     var prominent = true
 
     func makeBody(configuration: Configuration) -> some View {
+        BrandButtonBody(configuration: configuration, prominent: prominent)
+    }
+}
+
+/// Body of `BrandButtonStyle`, a View so it can read `isEnabled`: a disabled
+/// brand button must look disabled, not like a live primary action.
+private struct BrandButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let prominent: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
         let label = configuration.label
             .font(.body.weight(.semibold))
             .padding(.horizontal, 16)
@@ -218,7 +230,7 @@ struct BrandButtonStyle: ButtonStyle {
                                 RoundedRectangle(cornerRadius: Metric.radiusControl, style: .continuous)
                                     .strokeBorder(Color.white.opacity(0.25), lineWidth: 0.75)
                             )
-                            .shadow(color: Brand.gold.opacity(configuration.isPressed ? 0.10 : 0.30),
+                            .shadow(color: Brand.gold.opacity(configuration.isPressed || !isEnabled ? 0.10 : 0.30),
                                     radius: configuration.isPressed ? 3 : 9, y: configuration.isPressed ? 1 : 4)
                     )
             } else {
@@ -227,8 +239,9 @@ struct BrandButtonStyle: ButtonStyle {
                     .glassSurfaceInteractive(cornerRadius: Metric.radiusControl)
             }
         }
+        .saturation(isEnabled ? 1 : 0.15)
+        .opacity(isEnabled ? (configuration.isPressed ? 0.92 : 1) : 0.45)
         .scaleEffect(configuration.isPressed ? 0.97 : 1)
-        .opacity(configuration.isPressed ? 0.92 : 1)
         .animation(.spring(response: 0.28, dampingFraction: 0.7), value: configuration.isPressed)
     }
 }

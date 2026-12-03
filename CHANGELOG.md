@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Changed
+- The macOS app can filter and ingest a selection of session files, retry failed sessions, and review duplicate memories by group. Bulk deletion acts only on checked memories in visible groups and requires confirmation.
+- Claude Code remains the default for session digestion and duplicate analysis. Settings now also accepts an OpenRouter key and model. Optional auto-ingest processes new activity while the app is open; switching provider or model turns it off.
 - **Breaking: the local model is now EmbeddingGemma 2** (`mlx-community/embeddinggemma-2-8bit`, text encoder only, 768 dimensions, Apache-2.0), replacing BGE-M3. Google reports clearly better code and technical retrieval at the same multilingual text accuracy as EmbeddingGemma 1.
   - **Upgrading from 1.0.48 (BGE-M3) or a Gemini-based release:** run `npx gemdex-mcp install` (a new ~1.3 GB download), then `npx gemdex-mcp migrate`, or use Settings → Storage & Models in the app. Migration re-embeds memories from both older tables (`memories_mlx_bge_m3_8bit`, then `memories`) into `memories_mlx_embeddinggemma2_8bit`, keeping text, titles, timestamps, and attachments. Until you install, tools return setup guidance. Until you migrate, recall and hygiene stay unavailable.
   - Queries and stored memories use EmbeddingGemma 2's retrieval prompts, mean pooling, and normalization. The worker loads mlx-vlm's unmodified text encoder, pinned by hash, on MLX 0.32.3. It installs no other Python packages.

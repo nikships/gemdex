@@ -3,10 +3,39 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { errorMessage } from './errors.js';
 
+export type InferenceProvider = 'claude-code' | 'openrouter';
+
+export const INFERENCE_PROVIDERS: readonly InferenceProvider[] = ['claude-code', 'openrouter'];
+
+/** Inference choice for local ingestion and hygiene. The API key lives in `.env`. */
+export interface StoredInferenceSettings {
+    provider?: InferenceProvider;
+    openrouterModel?: string;
+}
+
+/** Sidecar-scheduled ingestion of new sessions; see `auto-ingest.ts`. */
+export interface AutoIngestSettings {
+    enabled: boolean;
+    /** Minutes between scheduled runs, {@link AUTO_INGEST_MIN_INTERVAL}–{@link AUTO_INGEST_MAX_INTERVAL}. */
+    intervalMinutes: number;
+    /** Epoch ms; zero before first enable, replaced with now on each enable. */
+    since: number;
+}
+
+export const AUTO_INGEST_MIN_INTERVAL = 15;
+export const AUTO_INGEST_MAX_INTERVAL = 1440;
+export const AUTO_INGEST_DEFAULT_INTERVAL = 60;
+
+export function validSince(value: unknown): value is number {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 && Number.isFinite(new Date(value).getTime());
+}
+
 export interface StoredClientConfig {
     version: 1;
     /** Custom folders the user added for chat-history ingestion (absolute paths). */
     ingestFolders?: string[];
+    inference?: StoredInferenceSettings;
+    autoIngest?: Partial<AutoIngestSettings>;
     /**
      * Keys written by other Gemdex versions (e.g. `remotes`). Kept verbatim on
      * rewrite so this file never destroys settings it does not own.
@@ -82,6 +111,57 @@ export class ClientConfigStore {
         }
         this.writeConfig(config);
         return folders;
+    }
+
+    getInferenceSettings(): StoredInferenceSettings {
+        const raw = this.load().inference;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+        const record = raw as Record<string, unknown>;
+        const provider = INFERENCE_PROVIDERS.find((candidate) => candidate === record.provider);
+        const openrouterModel = typeof record.openrouterModel === 'string' && record.openrouterModel.trim().length > 0
+            ? record.openrouterModel.trim()
+            : undefined;
+        return { ...(provider && { provider }), ...(openrouterModel && { openrouterModel }) };
+    }
+
+    /** Merge `patch` into the stored inference settings; other keys are kept. */
+    setInferenceSettings(patch: StoredInferenceSettings): StoredInferenceSettings {
+        const config = this.load();
+        const existing = config.inference && typeof config.inference === 'object' && !Array.isArray(config.inference)
+            ? config.inference
+            : {};
+        const next = { ...existing, ...patch };
+        config.inference = next;
+        this.writeConfig(config);
+        return this.getInferenceSettings();
+    }
+
+    /** Saved auto-ingest settings; malformed values read as their defaults. */
+    getAutoIngestSettings(): AutoIngestSettings {
+        const raw = this.load().autoIngest;
+        const record = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+        const interval = record.intervalMinutes;
+        const since = record.since;
+        return {
+            // Fail closed: a damaged cutoff must never make the backlog eligible.
+            enabled: record.enabled === true && validSince(since),
+            intervalMinutes: typeof interval === 'number' && Number.isInteger(interval)
+                && interval >= AUTO_INGEST_MIN_INTERVAL && interval <= AUTO_INGEST_MAX_INTERVAL
+                ? interval
+                : AUTO_INGEST_DEFAULT_INTERVAL,
+            since: validSince(since) ? since : 0,
+        };
+    }
+
+    /** Merge `patch` into the stored auto-ingest settings; other keys are kept. */
+    setAutoIngestSettings(patch: Partial<AutoIngestSettings>): AutoIngestSettings {
+        const config = this.load();
+        const existing = config.autoIngest && typeof config.autoIngest === 'object' && !Array.isArray(config.autoIngest)
+            ? config.autoIngest
+            : {};
+        config.autoIngest = { ...existing, ...this.getAutoIngestSettings(), ...patch };
+        this.writeConfig(config);
+        return this.getAutoIngestSettings();
     }
 
     getEnv(name: string): string | undefined {
