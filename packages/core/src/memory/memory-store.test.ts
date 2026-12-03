@@ -437,6 +437,23 @@ describe('MemoryStore', () => {
         expect((await chunky.get(saved.id))?.content).toBe(content);
     });
 
+    it('queues concurrent writers in the same process instead of failing them', async () => {
+        await store.save({ content: 'create the table first' });
+        const other = new MemoryStore({
+            embedding: new FakeEmbedding(),
+            vectorDatabase: new LanceDBVectorDatabase({ uri: path.join(tmpDir, 'lance') }),
+            blobStore: new FileBlobStore(path.join(tmpDir, 'blobs')),
+        });
+        const saved = await Promise.all([
+            ...Array.from({ length: 6 }, (_, i) => store.save({ content: `concurrent ${i}` })),
+            other.save({ content: 'second instance, same store' }),
+        ]);
+        expect(saved).toHaveLength(7);
+        for (const memory of saved) {
+            expect((await store.get(memory.id))?.content).toBe(memory.content);
+        }
+    });
+
     it('honors a write lock created by another OS process and never steals a stale lock', async () => {
         await store.save({ content: 'create the table first' });
         const lock = path.join(tmpDir, 'lance', '.gemdex-memory-write.lock');
@@ -1437,15 +1454,19 @@ describe('MemoryStore (legacy collection + migrateLegacy)', () => {
         });
         const migration = store.migrateLegacy();
         await started;
+        // Same-process writers queue behind the migration (another OS process
+        // is refused; see the write-lock test above).
+        const racing = second.save({ content: 'racing' });
+        let racingSettled = false;
+        void racing.then(() => { racingSettled = true; }, () => { racingSettled = true; });
         try {
-            await expect(second.save({ content: 'racing' })).rejects.toThrow('busy');
-            await expect(second.update(textId, { content: 'racing' })).rejects.toThrow('busy');
-            await expect(second.delete(textId)).rejects.toThrow('busy');
-            await expect(second.migrateLegacy()).rejects.toThrow('busy');
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            expect(racingSettled).toBe(false);
         } finally {
             release();
             await migration;
         }
+        expect((await second.get((await racing).id))?.content).toBe('racing');
         expect(await second.countLegacyMemories()).toBe(0);
     });
 

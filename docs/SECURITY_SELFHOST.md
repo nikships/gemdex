@@ -11,7 +11,8 @@ artifacts; no tool performs installation or migration implicitly. The stdio
 first-run gate (`packages/mcp/src/index.ts`, `onboarding.ts`) keeps all seven tools
 discoverable and returns setup instructions without memory writes.
 Data routes return `503 {needsInstall:true}` until MLX is installed.
-The local package has no model API-key or remote-backend setting.
+The local package has no embedding API-key or remote-backend setting; the
+only API key it stores is the optional OpenRouter key for ingestion/hygiene.
 The MLX worker uses private child-process pipes, not a listening HTTP service.
 
 Local ingestion/hygiene uses Claude Code Haiku through
@@ -22,6 +23,14 @@ These controls isolate inference from the user's agent setup; they do not
 make inference offline. Selected transcripts/candidates go to Claude Code.
 `checkClaudeCode` probes version/login without inference; sidecar start routes
 reject unready Claude Code with 400.
+
+The desktop sidecar can instead use OpenRouter
+(`packages/core/src/inference/openrouter.ts`, `packages/mcp/src/inference-settings.ts`)
+with a user-supplied key stored as `OPENROUTER_API_KEY` in `~/.gemdex/.env`
+(0600). Token-protected `/settings/inference*` routes never return the key,
+only a short hint; a key OpenRouter rejects (401) is not saved. With this
+provider, selected transcripts/candidates go to OpenRouter and the upstream
+model provider.
 
 `POST /mcp/sync/records` accepts prepared chat records from authorized clients,
 not raw transcripts. `packages/mcp-http/src/gemdex_mcp_http/sync.py` explicitly

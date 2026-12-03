@@ -1,6 +1,7 @@
 import { ClaudeCodeRunner, ClaudeStructuredRequest, DEFAULT_CLAUDE_MODEL } from '../inference/claude-code';
 import {
     ClusterJudge,
+    StructuredJudge,
     JUDGE_CONTENT_CHAR_LIMIT,
     JUDGE_RESPONSE_SCHEMA,
     JudgeMemberInput,
@@ -191,5 +192,33 @@ describe('ClusterJudge', () => {
             .rejects.toThrow(/overloaded/);
         const { runner } = fakeRunner({ answer: 'keep' });
         await expect(new ClusterJudge({ runner }).judge([member('a', 1)])).rejects.toThrow(/no verdict list/);
+    });
+    it('leaves concurrency to the hygiene manager default', () => {
+        expect(new ClusterJudge({ runner: fakeRunner({}).runner }).concurrency).toBeUndefined();
+    });
+});
+
+describe('StructuredJudge', () => {
+    it('passes any provider model through, names the schema, and treats empty strings as absent', async () => {
+        const runStructured = jest.fn(async () => ({
+            output: {
+                verdicts: [
+                    { memory_id: 'a', verdict: 'keep', superseded_by: '', evidence: '', confidence: 'high' },
+                    { memory_id: 'b', verdict: 'superseded', superseded_by: 'a', evidence: 'old vs new', confidence: 'medium' },
+                ],
+            },
+            models: ['openai/gpt-6-luna'],
+        }));
+        const judge = new StructuredJudge({ runner: { runStructured }, model: 'openai/gpt-6-luna', concurrency: 8 });
+        expect(judge.concurrency).toBe(8);
+        const members = [member('a', 2_000), member('b', 1_000)];
+        expect(await judge.judge(members)).toEqual([
+            { memoryId: 'a', verdict: 'keep', confidence: 'high' },
+            { memoryId: 'b', verdict: 'superseded', supersededBy: 'a', evidence: 'old vs new', confidence: 'medium' },
+        ]);
+        const request = (runStructured.mock.calls[0] as unknown[])[0] as ClaudeStructuredRequest;
+        expect(request.model).toBe('openai/gpt-6-luna');
+        expect(request.schema).toBe(JUDGE_RESPONSE_SCHEMA);
+        expect(request.schemaName).toBe('cluster_verdicts');
     });
 });

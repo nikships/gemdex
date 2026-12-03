@@ -19,9 +19,9 @@ actor APIClient {
     private var baseURL: URL
     private var token: String
     private let session: URLSession
-    /// Media saves and file searches wait on the local model to embed the
-    /// files, which can run far past the 30s idle timeout of ordinary calls.
-    private let mediaSession: URLSession
+    /// Cold history scans, clustering, model tests, and media embedding can
+    /// take longer than ordinary reads before sending their first byte.
+    private let longSession: URLSession
 
     init(baseURL: URL, token: String) {
         self.baseURL = baseURL
@@ -31,11 +31,11 @@ actor APIClient {
         config.timeoutIntervalForResource = 120
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
-        let mediaConfig = URLSessionConfiguration.ephemeral
-        mediaConfig.timeoutIntervalForRequest = 900
-        mediaConfig.timeoutIntervalForResource = 900
-        mediaConfig.waitsForConnectivity = false
-        self.mediaSession = URLSession(configuration: mediaConfig)
+        let longConfig = URLSessionConfiguration.ephemeral
+        longConfig.timeoutIntervalForRequest = 900
+        longConfig.timeoutIntervalForResource = 900
+        longConfig.waitsForConnectivity = false
+        self.longSession = URLSession(configuration: longConfig)
     }
 
     func update(baseURL: URL, token: String) {
@@ -64,8 +64,8 @@ actor APIClient {
         return req
     }
 
-    private func send(_ req: URLRequest, media: Bool = false) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await (media ? mediaSession : session).data(for: req)
+    private func send(_ req: URLRequest, longRunning: Bool = false) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await (longRunning ? longSession : session).data(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw APIError(status: -1, message: "No HTTP response")
         }
@@ -111,6 +111,43 @@ actor APIClient {
         return try decode(ConfigSummary.self, from: data)
     }
 
+    // MARK: - AI provider (ingestion + hygiene)
+
+    func inferenceSettings() async throws -> InferenceSettings {
+        let (data, _) = try await send(makeRequest("GET", "/settings/inference"))
+        return try decode(InferenceSettings.self, from: data)
+    }
+
+    /// Change the provider, the OpenRouter key (`""` clears it), and/or the model.
+    func updateInference(provider: String? = nil, openRouterKey: String? = nil, model: String? = nil) async throws -> InferenceSettings {
+        var payload: [String: Any] = [:]
+        if let provider { payload["provider"] = provider }
+        if let openRouterKey { payload["openrouterApiKey"] = openRouterKey }
+        if let model { payload["openrouterModel"] = model }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await send(makeRequest("PUT", "/settings/inference", body: body))
+        return try decode(InferenceSettings.self, from: data)
+    }
+
+    func testInference() async throws -> InferenceTestResult {
+        let (data, _) = try await send(makeRequest("POST", "/settings/inference/test", body: Data("{}".utf8)), longRunning: true)
+        return try decode(InferenceTestResult.self, from: data)
+    }
+
+    func inferenceModels() async throws -> InferenceModelCatalog {
+        let (data, _) = try await send(makeRequest("GET", "/settings/inference/models"))
+        return try decode(InferenceModelCatalog.self, from: data)
+    }
+
+    func autoIngestSettings(enabled: Bool? = nil, interval: Int? = nil) async throws -> AutoIngestStatus {
+        var payload: [String: Any] = [:]
+        if let enabled { payload["enabled"] = enabled }
+        if let interval { payload["intervalMinutes"] = interval }
+        let body = payload.isEmpty ? nil : try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await send(makeRequest(body == nil ? "GET" : "PUT", "/settings/auto-ingest", body: body))
+        return try decode(AutoIngestStatus.self, from: data)
+    }
+
     // MARK: - Local embedding model
 
     func embeddingStatus() async throws -> EmbeddingStatus {
@@ -151,7 +188,7 @@ actor APIClient {
         if let title, !title.isEmpty { payload["title"] = title }
         if !attachments.isEmpty { payload["attachments"] = attachments.map(\.json) }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let (data, _) = try await send(makeRequest("POST", "/memories", body: body), media: !attachments.isEmpty)
+        let (data, _) = try await send(makeRequest("POST", "/memories", body: body), longRunning: !attachments.isEmpty)
         struct Wrapper: Decodable { let memory: Memory }
         return try decode(Wrapper.self, from: data).memory
     }
@@ -165,7 +202,7 @@ actor APIClient {
         if let attachments { payload["attachments"] = attachments.map(\.json) }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let hasMedia = !(attachments ?? []).isEmpty
-        let (data, _) = try await send(request("PUT", path: "/memories/\(id)", body: body), media: hasMedia)
+        let (data, _) = try await send(request("PUT", path: "/memories/\(id)", body: body), longRunning: hasMedia)
         struct Wrapper: Decodable { let memory: Memory }
         return try decode(Wrapper.self, from: data).memory
     }
@@ -213,7 +250,7 @@ actor APIClient {
         if let query, !query.isEmpty { payload["query"] = query }
         if !attachments.isEmpty { payload["attachments"] = attachments.map(\.json) }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let (data, _) = try await send(makeRequest("POST", "/recall", body: body), media: !attachments.isEmpty)
+        let (data, _) = try await send(makeRequest("POST", "/recall", body: body), longRunning: !attachments.isEmpty)
         struct Wrapper: Decodable { let results: [RecallResult] }
         return try decode(Wrapper.self, from: data).results
     }
@@ -257,15 +294,17 @@ actor APIClient {
     /// `sources` is a list of `{source: claude|factory|codex|antigravity|custom, path?}` entries.
     func ingestScan(sources: [[String: Any]]) async throws -> IngestScanSummary {
         let body = try JSONSerialization.data(withJSONObject: ["sources": sources])
-        let (data, _) = try await send(makeRequest("POST", "/ingest/scan", body: body))
+        let (data, _) = try await send(makeRequest("POST", "/ingest/scan", body: body), longRunning: true)
         return try decode(IngestScanSummary.self, from: data)
     }
 
-    func ingestStart(sources: [[String: Any]], model: String?) async throws {
+    /// `files` limits the run to those new sessions (nil = every new session in `sources`).
+    func ingestStart(sources: [[String: Any]], model: String?, files: [String]? = nil) async throws {
         var payload: [String: Any] = ["sources": sources]
         if let model, !model.isEmpty { payload["model"] = model }
+        if let files { payload["files"] = files }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        _ = try await send(makeRequest("POST", "/ingest/start", body: body))
+        _ = try await send(makeRequest("POST", "/ingest/start", body: body), longRunning: true)
     }
 
     func ingestStatus() async throws -> IngestStatus {
@@ -288,16 +327,18 @@ actor APIClient {
         var payload: [String: Any] = [:]
         if let threshold { payload["threshold"] = threshold }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let (data, _) = try await send(makeRequest("POST", "/hygiene/scan", body: body))
+        let (data, _) = try await send(makeRequest("POST", "/hygiene/scan", body: body), longRunning: true)
         return try decode(HygieneScanSummary.self, from: data)
     }
 
-    func hygieneStart(model: String?, threshold: Double? = nil) async throws {
+    /// `clusterIds` limits the run to those clusters (nil = every live cluster).
+    func hygieneStart(model: String?, threshold: Double? = nil, clusterIds: [String]? = nil) async throws {
         var payload: [String: Any] = [:]
         if let model, !model.isEmpty { payload["model"] = model }
         if let threshold { payload["threshold"] = threshold }
+        if let clusterIds { payload["clusterIds"] = clusterIds }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        _ = try await send(makeRequest("POST", "/hygiene/start", body: body))
+        _ = try await send(makeRequest("POST", "/hygiene/start", body: body), longRunning: true)
     }
 
     func hygieneStatus() async throws -> HygieneStatus {
@@ -310,8 +351,8 @@ actor APIClient {
     }
 
     @discardableResult
-    func hygieneApply(ids: [String]) async throws -> Int {
-        let body = try JSONSerialization.data(withJSONObject: ["ids": ids])
+    func hygieneApply(ids: [String], scannedAt: Double) async throws -> Int {
+        let body = try JSONSerialization.data(withJSONObject: ["ids": ids, "scannedAt": scannedAt])
         let (data, _) = try await send(makeRequest("POST", "/hygiene/apply", body: body))
         struct Wrapper: Decodable { let deleted: Int }
         return try decode(Wrapper.self, from: data).deleted

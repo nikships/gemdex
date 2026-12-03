@@ -129,8 +129,8 @@ client filesystem paths. See the [/v1 contract](docs/BYOI_REMOTE_MODE.md).
 
 ## Chat history and memory hygiene
 
-Local digestion and hygiene use your existing Claude Code login. Install
-Claude Code and run `claude auth login`, then:
+Local digestion and hygiene use your existing Claude Code login by default. Install
+Claude Code and run `claude auth login`, or choose OpenRouter and save a key and model in the desktop app's **Settings → AI provider**. The CLI uses the same choice:
 
 ```bash
 npx gemdex-mcp status
@@ -144,17 +144,16 @@ memory and a cleaned transcript attachment. `backfill-transcripts` attaches
 files referenced by older digest footers, with `--dry-run` and `--force`
 options; missing files are skipped with a message.
 
-Inference runs as isolated `claude -p --model haiku` structured-JSON calls:
+With Claude selected, inference runs as isolated `claude -p --model haiku` structured-JSON calls:
 no tools, settings, skills, MCP servers, hooks, CLAUDE.md, or session
 persistence, and a temporary working directory. Concurrency is four, with at
 most three total attempts and a five-minute timeout per call.
 
-Cost estimates are Haiku API list-price equivalents ($1 input / $5 output per
+Claude cost estimates are Haiku API list-price equivalents ($1 input / $5 output per
 million tokens). With a Claude subscription, usage counts against plan limits,
-not a per-token bill. Local embeddings stay on-device, but ingestion transcripts
-and hygiene candidates go through Claude Code inference.
+not a per-token bill. OpenRouter estimates use its model catalog and runs are billed to your key.
 
-Hygiene first clusters local vectors, then judges candidates with Claude Code.
+Hygiene first clusters local vectors for free, then sends candidates to the selected provider when you choose **Analyze**.
 Deleting findings requires human approval. Self-hosted uploads instead use
 the server's Gemini digestion. See [chat-history paths](docs/CHAT_HISTORY.md).
 
@@ -164,9 +163,9 @@ The native macOS app manages the local pool: browse, search (by text or by
 file), and edit memories, attach and preview images, audio and video, ingest
 chat history, and review hygiene findings. It talks to `gemdex serve`, which binds
 only `127.0.0.1` and uses a per-launch token. Its contract exposes explicit MLX
-install/migration jobs and Claude Code readiness. Memory routes return
+install/migration jobs and AI provider readiness. Memory routes return
 `503 {needsInstall:true}` until installation; ingestion/hygiene start requires
-Claude Code readiness. See the [sidecar contract](packages/mcp/AGENTS.md#sidecar-contract).
+the selected provider to be ready. See the [sidecar contract](packages/mcp/AGENTS.md#sidecar-contract).
 
 The web manager is the primary human surface for self-hosted deployments.
 The desktop app is not a client for that pool.
@@ -228,7 +227,7 @@ self-hosted settings are in the [server README](packages/server/README.md#enviro
 Memory text and attachment bytes are plaintext unless you add your own storage
 controls. Gemdex provides no secret redaction or hosted custody service.
 Local embeddings run on-device; local ingestion and hygiene send selected
-content through Claude Code using your account. The self-hosted server sends
+text to the selected provider (Claude Code, or OpenRouter and its upstream model provider). Optional auto-ingest sends new sessions from detected and added folders while the app is open. The self-hosted server sends
 embedding payloads and uploaded-session digestion to Gemini using its key.
 See [custody](docs/BYOI_OPERATIONS.md#security-and-custody) and
 [self-host security](docs/SECURITY_SELFHOST.md).

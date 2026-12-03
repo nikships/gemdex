@@ -62,6 +62,7 @@ final class AppModel: ObservableObject {
 
     @Published var isEditorOpen = false
     @Published var showSettings = false
+    @Published var settingsPage: SettingsPage = .provider
     @Published var showIngest = false
     @Published var showHygiene = false
 
@@ -91,6 +92,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var hygieneStatus: HygieneStatus?
 
     let editor = EditorModel()
+    let hygiene = HygieneModel()
+    let ingest = IngestModel()
     let sidecar = SidecarManager()
     private(set) var api: APIClient?
     private var cancellables = Set<AnyCancellable>()
@@ -124,6 +127,8 @@ final class AppModel: ObservableObject {
 
     init() {
         editor.appModel = self
+        hygiene.app = self
+        ingest.app = self
         sidecar.$phase
             .receive(on: RunLoop.main)
             .sink { [weak self] phase in
@@ -204,7 +209,7 @@ final class AppModel: ObservableObject {
                 trackRunningEmbedding(cfg.embedding)
             }
         }
-        if cfg.claudeCode.isChecking {
+        if cfg.claudeCode.isChecking || cfg.inference?.status == "checking" {
             startClaudeCodePolling()
         }
     }
@@ -231,6 +236,7 @@ final class AppModel: ObservableObject {
             setStatus(Self.countLabel(list.count))
             // Pick up any in-flight sidecar job and keep the Activity Center
             // polling for the rest of the session.
+            await loadAutoIngest()
             await refreshActivityStatus()
             startActivityMonitoring()
         } catch let err as APIError where err.needsInstall {
@@ -587,10 +593,19 @@ final class AppModel: ObservableObject {
     /// Convenience mirror used by the legacy import banner path.
     var importActivity: JobActivity? { activities[.importFile] }
 
+    func openSettings(_ page: SettingsPage = .provider) {
+        settingsPage = page
+        showIngest = false
+        showHygiene = false
+        isEditorOpen = false
+        showSettings = true
+    }
+
     /// Jump into the panel for a job (or dismiss settings/editor first).
     func openActivity(_ kind: JobKind) {
         switch kind {
         case .ingest:
+            if activities[kind]?.isTerminal == true { ingest.phase = .finished }
             showSettings = false
             showHygiene = false
             isEditorOpen = false
@@ -605,10 +620,7 @@ final class AppModel: ObservableObject {
             break
         case .embedding:
             guard screen == .ready else { return }
-            showIngest = false
-            showHygiene = false
-            isEditorOpen = false
-            showSettings = true
+            openSettings(.storage)
         }
     }
 
@@ -644,6 +656,8 @@ final class AppModel: ObservableObject {
     /// rail lights up even before the first poll returns.
     func noteIngestStarted(total hintTotal: Int = 0) {
         lastIngestTerminalSignature = nil
+        ingestStatus = IngestStatus(state: "running", processed: 0, failed: 0, skipped: 0,
+                                    total: hintTotal, currentFile: nil, error: nil)
         upsertActivity(.running(
             kind: .ingest,
             title: "Ingesting chat history",
@@ -659,6 +673,7 @@ final class AppModel: ObservableObject {
     /// Called by HygieneView right after `POST /hygiene/start` succeeds.
     func noteHygieneStarted(total hintTotal: Int = 0) {
         lastHygieneTerminalSignature = nil
+        hygieneStatus = HygieneStatus(state: "running", judged: 0, failed: 0, total: hintTotal, error: nil)
         upsertActivity(.running(
             kind: .hygiene,
             title: "Analyzing memories",
@@ -708,6 +723,8 @@ final class AppModel: ObservableObject {
                     nanos = 1_000_000_000
                 } else if hasTerminal {
                     nanos = 3_000_000_000
+                } else if self.autoIngest?.enabled == true {
+                    nanos = 8_000_000_000
                 } else {
                     // Nothing to track — stop the loop; note*Started restarts it.
                     self.activityPollTask = nil
@@ -767,7 +784,7 @@ final class AppModel: ObservableObject {
             }
             upsertActivity(.running(
                 kind: .ingest,
-                title: "Ingesting chat history",
+                title: status.trigger == "auto" ? "Auto-ingesting new sessions" : "Ingesting chat history",
                 completed: done,
                 total: status.total,
                 detail: detail,
@@ -776,19 +793,19 @@ final class AppModel: ObservableObject {
             ))
 
         case "done", "failed", "cancelled":
-            let signature = "\(status.state):\(status.processed):\(status.failed):\(status.total):\(status.error ?? "")"
+            let signature = "\(status.startedAt ?? 0):\(status.state):\(status.processed):\(status.failed):\(status.total):\(status.error ?? "")"
             guard signature != lastIngestTerminalSignature else { return }
             lastIngestTerminalSignature = signature
             // Only surface a terminal chip if we were already tracking this run.
             // A cold-start poll of a leftover "done" status must not flash a banner.
             let wasTracking = activities[.ingest]?.isActive == true
                 || activities[.ingest]?.phase == .cancelling
-            guard wasTracking else { return }
+            guard wasTracking || status.trigger == "auto" else { return }
             let phase: JobPhase = status.state == "done" ? .completed
                 : status.state == "cancelled" ? .cancelled : .failed
             let title: String
             switch phase {
-            case .completed: title = "Ingestion complete"
+            case .completed: title = status.trigger == "auto" ? "Auto-ingest complete" : "Ingestion complete"
             case .cancelled: title = "Ingestion cancelled"
             default: title = "Ingestion failed"
             }
@@ -927,11 +944,107 @@ final class AppModel: ObservableObject {
     // MARK: - Claude Code readiness
 
     var claudeCode: ClaudeCodeReadiness? { config?.claudeCode }
-    /// Ingestion digests with the local Claude Code CLI.
-    var ingestionIsReady: Bool { config?.claudeCode.isReady ?? false }
-    /// Hygiene judging uses the same Claude Code CLI as ingestion.
+    /// Readiness of the AI provider selected for ingestion and hygiene
+    /// (Claude Code or OpenRouter). Older sidecars only report Claude Code.
+    var inferenceReadiness: InferenceReadiness? {
+        config?.inference ?? config.map {
+            InferenceReadiness(provider: "claude-code", status: $0.claudeCode.status, message: $0.claudeCode.message, model: "haiku")
+        }
+    }
+    var ingestionIsReady: Bool { inferenceReadiness?.status == "ready" }
+    /// Hygiene judging uses the same provider as ingestion.
     var hygieneIsReady: Bool { ingestionIsReady }
     var claudeCodeIsChecking: Bool { claudeCodeCheckPending || (config?.claudeCode.isChecking ?? false) }
+    var inferenceIsChecking: Bool { claudeCodeCheckPending || inferenceReadiness?.status == "checking" }
+
+    /// Full provider settings, loaded by Settings and the inline key prompt.
+    @Published private(set) var inferenceSettings: InferenceSettings?
+    @Published private(set) var inferenceCatalog: InferenceModelCatalog?
+    @Published private(set) var inferenceSaving = false
+    @Published var inferenceError: String?
+    @Published private(set) var catalogError: String?
+    @Published private(set) var autoIngest: AutoIngestStatus?
+    @Published private(set) var autoIngestError: String?
+    @Published private(set) var autoIngestSaving = false
+    private var autoRevision = 0
+    private var inferenceRevision = 0
+
+    func loadAutoIngest() async {
+        guard let api, !autoIngestSaving else { return }
+        let revision = autoRevision
+        do {
+            let result = try await api.autoIngestSettings()
+            guard revision == autoRevision else { return }
+            autoIngest = result
+            autoIngestError = nil
+        } catch {
+            guard revision == autoRevision else { return }
+            autoIngestError = (error as? APIError)?.status == 404 ? "Update the local sidecar to use auto-ingest." : error.localizedDescription
+        }
+    }
+
+    func updateAutoIngest(enabled: Bool? = nil, interval: Int? = nil) async {
+        guard let api, !autoIngestSaving else { return }
+        autoRevision += 1
+        autoIngestSaving = true
+        defer { autoIngestSaving = false }
+        do {
+            autoIngest = try await api.autoIngestSettings(enabled: enabled, interval: interval)
+            autoIngestError = nil
+            if autoIngest?.enabled == true { startActivityMonitoring() }
+        } catch { autoIngestError = error.localizedDescription }
+    }
+
+    func loadInferenceSettings() async {
+        guard let api, !inferenceSaving else { return }
+        let revision = inferenceRevision
+        do {
+            let result = try await api.inferenceSettings()
+            guard revision == inferenceRevision else { return }
+            inferenceSettings = result
+            noteInference(result.readiness)
+            inferenceError = nil
+        } catch {
+            guard revision == inferenceRevision else { return }
+            inferenceError = (error as? APIError)?.message ?? error.localizedDescription
+        }
+    }
+
+    func loadInferenceCatalog() async {
+        guard let api, inferenceCatalog == nil else { return }
+        catalogError = nil
+        do { inferenceCatalog = try await api.inferenceModels() }
+        catch { catalogError = error.localizedDescription }
+    }
+
+    /// Save provider/key/model. Returns true on success; the error is in `inferenceError`.
+    @discardableResult
+    func updateInference(provider: String? = nil, openRouterKey: String? = nil, model: String? = nil) async -> Bool {
+        guard let api, !inferenceSaving else { return false }
+        inferenceRevision += 1
+        inferenceSaving = true
+        inferenceError = nil
+        defer { inferenceSaving = false }
+        do {
+            let updated = try await api.updateInference(provider: provider, openRouterKey: openRouterKey, model: model)
+            inferenceSettings = updated
+            noteInference(updated.readiness)
+            await refreshConfig()
+            await loadAutoIngest()
+            // Scan estimates are priced for the provider that ran the scan.
+            if hygiene.scan != nil { Task { await hygiene.runScan() } }
+            return true
+        } catch {
+            inferenceError = (error as? APIError)?.message ?? error.localizedDescription
+            return false
+        }
+    }
+
+    private func noteInference(_ readiness: InferenceReadiness?) {
+        guard let readiness, var cfg = config, cfg.inference != readiness else { return }
+        cfg.inference = readiness
+        config = cfg
+    }
 
     /// Explicit re-probe (`POST /config/check`). The sidecar waits for the
     /// probe, so the response carries a settled status.
@@ -966,7 +1079,10 @@ final class AppModel: ObservableObject {
                 guard let self, !Task.isCancelled else { return }
                 guard let api = self.api, let cfg = try? await api.config() else { continue }
                 self.config = cfg
-                if !cfg.claudeCode.isChecking { break }
+                if !cfg.claudeCode.isChecking && cfg.inference?.status != "checking" {
+                    if self.inferenceSettings != nil { await self.loadInferenceSettings() }
+                    break
+                }
             }
             self?.claudeCodePollTask = nil
         }

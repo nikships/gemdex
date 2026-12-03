@@ -12,8 +12,7 @@ embedded by the local EmbeddingGemma 2 model on MLX (text, images, audio and vid
 the sidecar, reads a localhost handshake, and drives a browse/create/edit/delete
 UI (memories with image/audio/video/file attachments, semantic free-text
 search and search by file, JSONL export/import). Chat-history ingestion and
-memory hygiene run on the user's local Claude Code CLI (`claude -p`, Haiku)
-through the sidecar. Behavior changes belong
+memory hygiene use the sidecar's selected inference provider. Behavior changes belong
 in `core`/`mcp`/`server`, not here. This is Swift/SwiftUI — the repo-wide TS
 lint rules (`??` over `||`, no `eslint-disable`) do **not** apply.
 
@@ -111,7 +110,10 @@ only), `GET /memories/:id/attachments/:attachmentId` (stream bytes),
 `POST /recall` (semantic search by text and/or attached media), `GET /export`,
 `POST /import`, the ingestion set: `GET /ingest/sources`,
 `POST|DELETE /ingest/folders`, `POST /ingest/scan`, `POST /ingest/start`,
-`GET /ingest/status`, `POST /ingest/cancel`, and the memory-hygiene set:
+`GET /ingest/status` (`trigger: manual | auto` labels scheduled runs),
+`POST /ingest/cancel`, `GET|PUT /settings/auto-ingest` (sidecar-scheduled
+ingestion of new sessions; see the
+[sidecar contract](../mcp/AGENTS.md#auto-ingest)), and the memory-hygiene set:
 `GET /hygiene/report`, `POST /hygiene/scan`, `POST /hygiene/start`,
 `GET /hygiene/status`, `POST /hygiene/cancel`, `POST /hygiene/apply`,
 `POST /hygiene/dismiss`. `PUT /memories/:id` always sends content/title and
@@ -124,19 +126,20 @@ the model embeds the files before the sidecar answers.
 
 ## Readiness gates
 
-`GET /config` returns `{configured, embedding, claudeCode}`.
+`GET /config` returns `{configured, embedding, claudeCode, inference}`.
+`inference` (`{provider, status, message?, model}`) is the readiness of the
+provider selected for ingestion and hygiene: `claude-code` (default) or
+`openrouter` (user API key, managed through `GET|PUT /settings/inference`,
+`POST /settings/inference/test`, `GET /settings/inference/models`). The
+sidecar gates ingest/hygiene start on it, so run buttons should follow
+`inference.status` rather than `claudeCode.status` alone.
 
 - **Memory UI** is gated only on `configured` (the local EmbeddingGemma 2/MLX model is
   installed and the store is mounted). `AppModel.syncConfigGate()` shows
   `SetupView` while it is false; memory routes answer
   `503 {needsInstall: true}` in that state and `handleNeedsInstall` routes back
   to setup.
-- **Ingest + hygiene** run buttons are gated on
-  `config.claudeCode.status == "ready"` (`AppModel.ingestionIsReady` /
-  `hygieneIsReady`). Other statuses are `checking` (AppModel polls `GET /config`
-  every 500 ms until it settles), `missing`, `unauthenticated`, and `error`.
-  `ClaudeCodeReadinessAlert` shows the sidecar's `message` with **Check again**
-  (`POST /config/check`, which waits for the probe) and **Open Settings**.
+- Local scans do not require an AI account. `IngestModel` and `HygieneModel` are owned by `AppModel` so closing a panel preserves the selected rows and review position. Ingest sends only included paths in the current filtered view. Duplicate deletion requires explicit confirmation; never preselect keepers or memories with attachments.
 
 ### Local embedding model
 
@@ -160,12 +163,9 @@ error text); `409` if a job is already running. Both jobs share
 same status/error/request-exclusion state; `syncConfigGate()` re-runs when a
 job finishes, which also reloads the memory list.
 
-### Claude Code
+### Inference settings
 
-Storage & Models also shows the Claude Code row: status, version, path,
-message, last check time, and **Check again**. Scan results in Ingest and
-Hygiene show the model (`haiku`) and one "≈ $X at API list price" line; a
-Claude subscription login is not billed per token.
+**AI provider** manages Claude Code or OpenRouter. **Auto-ingest** is separately opt-in: its scope is all detected and added folders, independent of the manual picker. Keep that scope, billing, and provider visible when enabling it.
 
 ## Concurrency model
 

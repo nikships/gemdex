@@ -44,7 +44,7 @@ struct DetailPane: View {
 
     /// The job whose panel is currently showing its own progress.
     private var openPanelJob: JobKind? {
-        if model.showSettings { return .embedding }
+        if model.showSettings { return model.settingsPage == .storage ? .embedding : nil }
         if model.showIngest { return .ingest }
         if model.showHygiene { return .hygiene }
         return nil

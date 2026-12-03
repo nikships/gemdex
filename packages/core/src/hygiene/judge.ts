@@ -1,4 +1,5 @@
 import { ClaudeCodeRunner, DEFAULT_CLAUDE_MODEL, assertSupportedModel } from '../inference/claude-code';
+import type { StructuredRunner } from '../inference/structured-runner';
 import { HygieneConfidence, HygieneFinding, HygieneVerdictKind } from './types';
 
 /** Content chars per memory included in a judge prompt. */
@@ -150,24 +151,29 @@ export function parseJudgeResponse(text: string, memberIds: string[]): HygieneFi
 /** Anything that returns per-member verdicts for one cluster. */
 export interface Judge {
     readonly model: string;
+    /** Parallel cluster judgements the hygiene manager runs; it uses its default when unset. */
+    readonly concurrency?: number;
     /** Judge one cluster. `members` should be ordered newest-first (scan order). */
     judge(members: JudgeMemberInput[]): Promise<HygieneFinding[]>;
 }
 
-export interface ClusterJudgeConfig {
-    model?: string;
-    runner?: ClaudeCodeRunner;
+export interface StructuredJudgeConfig {
+    runner: StructuredRunner;
+    /** Provider model id, passed through unvalidated. */
+    model: string;
+    concurrency?: number;
 }
 
-/** Judges one cluster of memories through the user's local Claude Code CLI. */
-export class ClusterJudge implements Judge {
+/** Judges one cluster through any {@link StructuredRunner} (e.g. OpenRouter). */
+export class StructuredJudge implements Judge {
     readonly model: string;
-    private readonly runner: ClaudeCodeRunner;
+    readonly concurrency?: number;
+    private readonly runner: StructuredRunner;
 
-    constructor(config: ClusterJudgeConfig = {}) {
-        this.model = config.model ?? DEFAULT_CLAUDE_MODEL;
-        assertSupportedModel(this.model);
-        this.runner = config.runner ?? new ClaudeCodeRunner();
+    constructor(config: StructuredJudgeConfig) {
+        this.model = config.model;
+        this.runner = config.runner;
+        if (config.concurrency !== undefined) this.concurrency = config.concurrency;
     }
 
     async judge(members: JudgeMemberInput[]): Promise<HygieneFinding[]> {
@@ -176,7 +182,22 @@ export class ClusterJudge implements Judge {
             systemPrompt: JUDGE_SYSTEM_INSTRUCTION,
             prompt: buildJudgePrompt(members),
             schema: JUDGE_RESPONSE_SCHEMA,
+            schemaName: 'cluster_verdicts',
         });
         return parseJudgeOutput(output, members.map((m) => m.memoryId));
+    }
+}
+
+export interface ClusterJudgeConfig {
+    model?: string;
+    runner?: StructuredRunner;
+}
+
+/** Judges one cluster of memories through the user's local Claude Code CLI. */
+export class ClusterJudge extends StructuredJudge {
+    constructor(config: ClusterJudgeConfig = {}) {
+        const model = config.model ?? DEFAULT_CLAUDE_MODEL;
+        assertSupportedModel(model);
+        super({ model, runner: config.runner ?? new ClaudeCodeRunner() });
     }
 }

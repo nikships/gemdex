@@ -126,6 +126,25 @@ export interface IngestScanTotals {
     estimates: ModelCostEstimate[];
 }
 
+/** One processable new session as listed by a scan, for selection in a client. */
+export interface SessionSummary {
+    filePath: string;
+    source: IngestSource;
+    sessionId: string;
+    /** The session's own title, else its first user message on one line (~120 chars). */
+    title?: string;
+    cwd?: string;
+    gitBranch?: string;
+    /** Epoch milliseconds of the first/last transcript events, when present. */
+    firstTs?: number;
+    lastTs?: number;
+    mtimeMs: number;
+    size: number;
+    turnCount: number;
+    /** Estimated digest input tokens for this session alone. */
+    estimatedInputTokens: number;
+}
+
 /** Result of scanning sources without running ingestion. */
 export interface IngestScanResult extends IngestScanTotals {
     buckets: ScanBuckets;
@@ -133,17 +152,47 @@ export interface IngestScanResult extends IngestScanTotals {
     processableFiles: SessionFile[];
     /** New files skipped because they did not contain enough real conversation. */
     skippedTrivialFiles: SessionFile[];
+    /** One summary per processable file, newest activity (`lastTs ?? mtimeMs`) first. */
+    sessions: SessionSummary[];
 }
 
 export type IngestRunState = 'idle' | 'running' | 'done' | 'failed' | 'cancelled';
 
+/** Who started a run: a person (CLI, app) or the sidecar's auto-ingest scheduler. */
+export type IngestTrigger = 'manual' | 'auto';
+
+/** A session digested and saved during the current/last run. */
+export interface IngestSavedSession {
+    filePath: string;
+    memoryId: string;
+    /** Title of the saved digest memory. */
+    title: string;
+}
+
+/** A session that failed to digest or save during the current/last run. */
+export interface IngestFailure {
+    filePath: string;
+    /** Session title as listed by scan, when one could be derived. */
+    title?: string;
+    error: string;
+}
+
 /** Live progress for an in-flight (or finished) ingestion run. */
 export interface IngestProgress {
     state: IngestRunState;
+    /** Who started the current/last run; absent before the first run. */
+    trigger?: IngestTrigger;
     processed: number;
     failed: number;
     skipped: number;
     total: number;
     currentFile?: string;
     error?: string;
+    /** Epoch milliseconds when the current/last run started and finished. */
+    startedAt?: number;
+    finishedAt?: number;
+    /** Every session saved by the current/last run; reset when a run starts. */
+    saved: IngestSavedSession[];
+    /** Every session that failed in the current/last run; reset when a run starts. */
+    failures: IngestFailure[];
 }

@@ -1,455 +1,334 @@
 import SwiftUI
 import AppKit
 
-/// Ingest coding-agent chat history as memories. Four-step flow:
-/// pick sources → scan (buckets + list-price estimate) → run with live
-/// progress → done summary. Digests are written by the local Claude Code CLI
-/// behind the sidecar's `/ingest/*` routes; this view is a thin client over
-/// the Activity Center's polled status.
+/// Ingest coding-agent sessions as memories. The scan runs as soon as the
+/// panel opens; every new session is a row in a sortable, filterable table
+/// with bulk picks (time window, project, search, "select all shown"), and
+/// the footer prices exactly what's picked. Digests are written by the
+/// selected AI provider behind the sidecar's `/ingest/*` routes.
 @MainActor
 struct IngestView: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.dismiss) private var dismiss
-    var isEmbedded: Bool = false
-
-    private enum Step {
-        case sources
-        case scanned
-        case running
-        case done
-    }
-
-    @State private var step: Step = .sources
-    @State private var sources: IngestSources?
-    @State private var selectedPresets: Set<String> = []
-    @State private var selectedCustom: Set<String> = []
-    @State private var scan: IngestScanSummary?
-    @State private var selectedModel = ""
-    @State private var status: IngestStatus?
-    @State private var busy = false
-    @State private var error: String?
-
-    /// Prefer the Activity Center's live poll so closing this panel never
-    /// freezes the numbers shown when the user comes back.
-    private var liveStatus: IngestStatus? { model.ingestStatus ?? status }
+    @EnvironmentObject var ingest: IngestModel
+    var isEmbedded: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    content
-                    if let error {
-                        Text(error).font(.callout).foregroundStyle(Brand.terracotta)
-                            .textSelection(.enabled)
-                    }
+            switch ingest.phase {
+            case .loading:
+                ProgressView("Loading sources…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .pick:
+                IngestPicker()
+            case .running, .finished:
+                IngestProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task { await ingest.open() }
+        .onChange(of: model.ingestStatus?.state) { _ in ingest.syncWithActivity() }
+    }
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "tray.and.arrow.down")
+                .font(.title2)
+                .foregroundStyle(Brand.gold)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Ingest chat history").font(.title3.bold())
+                Text("Turn coding-agent sessions into memories: one digest per session, linked to its transcript.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button { model.openSettings(.automatic) } label: {
+                Label(model.autoIngest?.enabled == true ? "Auto-ingest on" : "Auto-ingest…", systemImage: "clock.arrow.circlepath")
+            }.controlSize(.small)
+            PanelCloseButton { model.showIngest = false }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+}
+
+// MARK: - Picking sessions
+
+@MainActor
+private struct IngestPicker: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var ingest: IngestModel
+    @State private var rowSelection = Set<String>()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                if !model.ingestionIsReady {
+                    InferenceReadinessAlert(blockedFeature: "Ingestion is disabled until an AI provider is ready. You can still browse and pick sessions.")
                 }
-                .padding(20)
+                sourcesBar
+                scanSummary
+                if !ingest.sessions.isEmpty {
+                    filterBar
+                }
+                if let error = ingest.error {
+                    ErrorText(error)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+
+            if ingest.sessions.isEmpty {
+                emptyState
+            } else if ingest.visibleSessions.isEmpty {
+                VStack(spacing: 8) {
+                    Text("No sessions match these filters.").foregroundStyle(.secondary)
+                    Button("Show All Sessions") { ingest.search = ""; ingest.project = nil; ingest.window = .all }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // A Table reports its full content height as ideal height;
+                // without a flexible frame 3,000 rows push the header and
+                // footer off-screen.
+                table
+                    .frame(minHeight: 120, maxHeight: .infinity)
+                    .layoutPriority(-1)
             }
             Divider()
             footer
         }
-        .frame(width: isEmbedded ? nil : 620, height: isEmbedded ? nil : 600)
-        .frame(maxWidth: isEmbedded ? 600 : .infinity)
-        .background(isEmbedded ? nil : BrandBackdrop())
-        .task { await loadSources() }
-        // Re-enter the right step if the Activity Center is already tracking
-        // a run (user navigated away and came back).
-        .onChange(of: model.ingestStatus?.state) { _ in
-            syncStepWithActivity()
-        }
-        .onChange(of: model.activities[.ingest]?.phase) { _ in
-            syncStepWithActivity()
+    }
+
+    // MARK: Sources
+
+    private var sourcesBar: some View {
+        HStack(spacing: 8) {
+            if let sources = ingest.sources {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { sourceChips(sources) }.fixedSize()
+                    Menu("Sources (\(ingest.selectedPresets.count + ingest.selectedCustom.count))") {
+                        ForEach(sources.presets.filter(\.exists)) { preset in
+                            Toggle(IngestModel.sourceLabel(preset.source), isOn: Binding(
+                                get: { ingest.selectedPresets.contains(preset.source) },
+                                set: { _ in ingest.toggleSource(preset: preset.source) }))
+                        }
+                        ForEach(sources.customFolders) { folder in
+                            Toggle(folder.path, isOn: Binding(get: { ingest.selectedCustom.contains(folder.path) }, set: { _ in ingest.toggleSource(custom: folder.path) }))
+                        }
+                        if !sources.customFolders.isEmpty {
+                            Menu("Remove a Folder") {
+                                ForEach(sources.customFolders) { folder in
+                                    Button(folder.path) { Task { await ingest.removeFolder(folder.path) } }
+                                }
+                            }
+                        }
+                    }.fixedSize()
+                }
+            }
+            Button { addFolder() } label: { Label("Folder", systemImage: "plus") }
+                .controlSize(.small)
+                .help("Add a folder of .jsonl session transcripts")
+            Spacer()
+            if ingest.scanning {
+                ProgressView().controlSize(.small)
+                Text(ingest.scan == nil ? "Reading \(ingest.selectedSessionCount.formatted()) sessions…" : "Rescanning…")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help("The first scan reads every transcript; later scans only read new or changed files.")
+            } else {
+                Button { Task { await ingest.runScan() } } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Rescan session folders")
+                    .help("Scan again")
+                    .disabled(!ingest.hasSourceSelection)
+            }
         }
     }
 
-    // MARK: - Header / footer
+    @ViewBuilder private func sourceChips(_ sources: IngestSources) -> some View {
+        ForEach(sources.presets.filter(\.exists)) { preset in
+            SourceChip(
+                title: IngestModel.sourceLabel(preset.source),
+                count: preset.sessionCount,
+                isOn: ingest.selectedPresets.contains(preset.source),
+                help: preset.path
+            ) { ingest.toggleSource(preset: preset.source) }
+        }
+        ForEach(sources.customFolders) { folder in
+            SourceChip(
+                title: IngestModel.sourceLabel("custom", path: folder.path),
+                count: folder.exists ? folder.sessionCount : nil,
+                isOn: ingest.selectedCustom.contains(folder.path),
+                help: folder.exists ? folder.path : "\(folder.path) (not found)",
+                onRemove: { Task { await ingest.removeFolder(folder.path) } }
+            ) { ingest.toggleSource(custom: folder.path) }
+        }
+    }
 
-    private var header: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                Label("Ingest chat history", systemImage: "tray.and.arrow.down")
-                    .font(.title3.bold())
-                Text("Distill coding-agent sessions into memories — one digest per session, with a pointer back to the raw transcript.")
-                    .font(.callout).foregroundStyle(.secondary)
+    @ViewBuilder
+    private var scanSummary: some View {
+        if let scan = ingest.scan {
+            let already = scan.buckets.upToDate.count + scan.buckets.changedFiles.count
+            let tooShort = scan.skippedTrivialFiles?.count ?? 0
+            HStack(spacing: 6) {
+                Text("\(scan.pendingCount) new").bold()
+                Text("·  \(already) already ingested")
+                if tooShort > 0 { Text("·  \(tooShort) too short to digest") }
+                if !scan.buckets.skippedActive.isEmpty { Text("·  \(scan.buckets.skippedActive.count) still active") }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .help("Gemdex digests each session once. Sessions active in the last 10 minutes wait for the next scan.")
+        }
+    }
+
+    private var filterBar: some View {
+        HStack(spacing: 10) {
+            Picker("", selection: $ingest.window) {
+                ForEach(IngestModel.Window.allCases) { window in
+                    Text(window.label).tag(window)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            Menu {
+                Button("All projects") { ingest.project = nil }
+                Divider()
+                ForEach(ingest.projects, id: \.name) { entry in
+                    Button("\(entry.name)  (\(entry.count))") { ingest.project = entry.name }
+                }
+            } label: {
+                Label(ingest.project ?? "All projects", systemImage: "folder").lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .frame(maxWidth: 130)
+            TextField("Search sessions", text: $ingest.search)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 140, maxWidth: 260)
+            Spacer()
+            Button(ingest.allVisibleIncluded ? "Deselect \(ingest.visibleSessions.count) Shown" : "Select \(ingest.visibleSessions.count) Shown") {
+                ingest.includeVisible(!ingest.allVisibleIncluded)
+            }
+            .disabled(ingest.visibleSessions.isEmpty)
+            if !ingest.included.isEmpty {
+                Button("Clear") { ingest.clearIncluded() }
+            }
+        }
+        .controlSize(.small)
+    }
+
+    // MARK: Table
+
+    private var table: some View {
+        Table(ingest.visibleSessions, selection: $rowSelection, sortOrder: $ingest.sortOrder) {
+            TableColumn("") { session in
+                Toggle("Include \(session.displayTitle)", isOn: Binding(
+                    get: { ingest.included.contains(session.filePath) },
+                    set: { _ in ingest.toggle(session) }
+                ))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+            }
+            .width(22)
+            TableColumn("Session", value: \.displayTitle) { session in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(session.displayTitle).lineLimit(1).truncationMode(.tail)
+                    if let branch = session.gitBranch, !branch.isEmpty {
+                        Text(branch).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                .help(session.filePath)
+            }
+            TableColumn("Project", value: \.project) { session in
+                Text(session.project).foregroundStyle(.secondary).lineLimit(1)
+                    .help(session.cwd ?? "")
+            }
+            .width(min: 80, ideal: 120, max: 200)
+            TableColumn("Source", value: \.source) { session in
+                Text(IngestModel.sourceLabel(session.source)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .width(min: 84, ideal: 90, max: 120)
+            TableColumn("Last active", value: \.lastActive) { session in
+                Text(Format.relative(session.lastActive)).foregroundStyle(.secondary)
+                    .help(Format.date(session.lastActive))
+            }
+            .width(min: 90, ideal: 96, max: 120)
+            TableColumn("Turns", value: \.turns) { session in
+                Text(session.turnCount.map(String.init) ?? "—").monospacedDigit().foregroundStyle(.secondary)
+            }
+            .width(min: 40, ideal: 48, max: 64)
+            TableColumn("Size", value: \.tokens) { session in
+                Text(Format.tokens(session.tokens)).monospacedDigit().foregroundStyle(.secondary)
+                    .help("≈ \(session.tokens) input tokens")
+            }
+            .width(min: 44, ideal: 54, max: 70)
+        }
+        .contextMenu(forSelectionType: String.self) { paths in
+            if !paths.isEmpty {
+                Button("Select \(paths.count == 1 ? "Session" : "\(paths.count) Sessions")") { ingest.set(paths, included: true) }
+                Button("Deselect \(paths.count == 1 ? "Session" : "\(paths.count) Sessions")") { ingest.set(paths, included: false) }
+                if paths.count == 1, let path = paths.first {
+                    Divider()
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+                }
+            }
+        } primaryAction: { paths in
+            // Double-click / Return toggles the highlighted rows.
+            let allOn = paths.allSatisfy { ingest.included.contains($0) }
+            ingest.set(paths, included: !allOn)
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            if ingest.scanning {
+                ProgressView()
+                Text("Looking for new sessions…").foregroundStyle(.secondary)
+            } else if !ingest.hasSourceSelection {
+                Text("Pick a source above to look for sessions.").foregroundStyle(.secondary)
+            } else if ingest.scan?.sessions != nil {
+                Image(systemName: "checkmark.circle").font(.system(size: 36)).foregroundStyle(Brand.sage)
+                Text("No new sessions ready to ingest in these sources.").foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: Footer
+
+    private var footer: some View {
+        let count = ingest.includedSessions.count
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(count == 0 ? "No sessions selected" : "\(count) selected from the current view")
+                    .font(.callout.bold())
+                if count > 0 {
+                    Text(costText).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                } else if !rowSelection.isEmpty {
+                    Text("Double-click rows (or right-click) to select them").font(.caption).foregroundStyle(.secondary)
+                }
             }
             Spacer()
             Button {
-                close()
+                Task { await ingest.start() }
             } label: {
-                Image(systemName: "xmark")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 26, height: 26)
-                    .glassSurfaceInteractive(cornerRadius: 999)
+                Text(count == 0 ? "Ingest" : "Ingest \(count) \(count == 1 ? "Session" : "Sessions")")
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("Close")
+            .brandPrimary()
+            .keyboardShortcut(.defaultAction)
+            .disabled(ingest.scanning || ingest.busy || count == 0 || !model.ingestionIsReady || ingest.isRunning)
         }
-        .padding(20)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
     }
 
-    @ViewBuilder
-    private var footer: some View {
-        HStack {
-            Spacer()
-            switch step {
-            case .sources:
-                Button("Scan New Sessions") { Task { await runScan() } }
-                    .buttonStyle(BrandButtonStyle())
-                    .disabled(busy || !hasSelection || !ingestReady)
-            case .scanned:
-                Button("Back") { step = .sources; scan = nil; error = nil }
-                Button("Start Ingestion") { Task { await start() } }
-                    .buttonStyle(BrandButtonStyle())
-                    .disabled(busy || (scan?.pendingCount ?? 0) == 0 || !ingestReady)
-            case .running:
-                Text(model.activities[.ingest]?.phase == .cancelling
-                     ? "Cancelling… already-saved digests are kept"
-                     : "Runs in the background — safe to leave this panel")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Spacer(minLength: 8)
-                Button("Cancel") { model.cancelActivity(.ingest) }
-                    .disabled(busy || model.activities[.ingest]?.phase == .cancelling)
-            case .done:
-                Button("Ingest more") {
-                    step = .sources
-                    scan = nil
-                    status = nil
-                    error = nil
-                }
-                Button("Done") { close() }
-                    .buttonStyle(BrandButtonStyle())
-            }
+    private var costText: String {
+        var parts = ["≈ \(Format.tokens(ingest.includedTokens)) tokens"]
+        if let usd = ingest.includedCostUsd {
+            parts.append("≈ \(Format.usd(usd))" + (ingest.modelLabel.map { " with \($0)" } ?? ""))
         }
-        .padding(16)
-    }
-
-    // MARK: - Step content
-
-    @ViewBuilder
-    private var content: some View {
-        switch step {
-        case .sources: sourcesStep
-        case .scanned: scannedStep
-        case .running: runningStep
-        case .done: doneStep
-        }
-    }
-
-    @ViewBuilder
-    private var sourcesStep: some View {
-        if let sources {
-            VStack(alignment: .leading, spacing: 14) {
-                if !ingestReady {
-                    ClaudeCodeReadinessAlert(
-                        blockedFeature: "Scanning and ingestion are disabled. Digests are written by your local Claude Code CLI."
-                    )
-                }
-                Text("Session folders").font(.headline)
-                ForEach(sources.presets) { preset in
-                    folderRow(preset,
-                              checked: selectedPresets.contains(preset.source),
-                              toggle: { togglePreset(preset) },
-                              removable: false,
-                              enabled: ingestReady)
-                }
-                ForEach(sources.customFolders) { folder in
-                    folderRow(folder,
-                              checked: selectedCustom.contains(folder.path),
-                              toggle: { toggleCustom(folder) },
-                              removable: true,
-                              enabled: ingestReady)
-                }
-                Button {
-                    addFolder()
-                } label: {
-                    Label("Add Folder…", systemImage: "plus")
-                }
-                .disabled(busy || !ingestReady)
-            }
-        } else {
-            ProgressView("Loading sources…")
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 40)
-        }
-    }
-
-    private func folderRow(
-        _ folder: IngestFolderSummary,
-        checked: Bool,
-        toggle: @escaping () -> Void,
-        removable: Bool,
-        enabled: Bool = true
-    ) -> some View {
-        HStack(spacing: 10) {
-            Toggle(isOn: Binding(get: { checked }, set: { _ in toggle() })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(folderTitle(folder)).font(.body.weight(.medium))
-                    Text(folder.path).font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                }
-            }
-            .toggleStyle(.checkbox)
-            .disabled(!folder.exists || !enabled)
-            Spacer()
-            Text(folder.exists ? "\(folder.sessionCount) sessions" : "not found")
-                .font(.caption)
-                .foregroundStyle(folder.exists ? Color.secondary : Brand.terracotta)
-            if removable {
-                Button {
-                    Task { await removeFolder(folder.path) }
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .disabled(!enabled || busy)
-                .accessibilityLabel("Remove folder")
-            }
-        }
-        .padding(10)
-        .glassSurface(cornerRadius: Metric.radiusCard)
-    }
-
-    private func folderTitle(_ folder: IngestFolderSummary) -> String {
-        switch folder.source {
-        case "claude": return "Claude Code"
-        case "factory": return "Factory CLI"
-        case "codex": return "Codex"
-        case "antigravity": return "Antigravity"
-        default: return (folder.path as NSString).lastPathComponent
-        }
-    }
-
-    @ViewBuilder
-    private var scannedStep: some View {
-        if let scan {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Scan results").font(.headline)
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    GridRow {
-                        Text("New sessions ready to ingest"); Text("\(scan.pendingCount)").bold()
-                    }
-                    GridRow {
-                        Text("Previously ingested, later changed");
-                        Text("\(scan.buckets.changedFiles.count) skipped").foregroundStyle(.secondary)
-                    }
-                    GridRow {
-                        Text("Previously ingested, unchanged"); Text("\(scan.buckets.upToDate.count)").foregroundStyle(.secondary)
-                    }
-                    GridRow {
-                        Text("Skipped (active in last 10 min)"); Text("\(scan.buckets.skippedActive.count)").foregroundStyle(.secondary)
-                    }
-                }
-                .font(.callout)
-
-                if !scan.buckets.changedFiles.isEmpty {
-                    Label("Gemdex never reprocesses a session after its first successful ingest. Changed transcripts stay linked through the original memory's provenance path.",
-                          systemImage: "lock.shield.fill")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .padding(10)
-                        .glassSurface(cornerRadius: Metric.radiusCard, tint: Brand.sage)
-                }
-
-                if scan.pendingCount == 0 {
-                    Label("No new sessions to ingest. Previously ingested sessions are left untouched.",
-                          systemImage: "checkmark.circle")
-                        .foregroundStyle(Brand.sage)
-                } else {
-                    Divider()
-                    Text("Model & cost").font(.headline)
-                    Text("≈ \(formatTokens(scan.estimatedInputTokens)) input tokens across \(scan.pendingCount) new sessions. Pricing as of \(sources?.pricingAsOf ?? "—").")
-                        .font(.caption).foregroundStyle(.secondary)
-                    ClaudeModelCostSummary(
-                        models: sources?.models ?? [],
-                        estimates: scan.estimates,
-                        selectedModel: $selectedModel
-                    )
-                }
-            }
-        }
-    }
-
-    private var runningStep: some View {
-        let s = liveStatus
-        return VStack(alignment: .leading, spacing: 14) {
-            Text(model.activities[.ingest]?.phase == .cancelling ? "Cancelling…" : "Ingesting…")
-                .font(.headline)
-            let processed = (s?.processed ?? 0) + (s?.failed ?? 0)
-            ProgressView(value: Double(processed), total: Double(max(s?.total ?? 1, 1)))
-                .tint(Brand.gold)
-            HStack {
-                Text("\(s?.processed ?? 0) ingested · \(s?.failed ?? 0) failed · \(s?.total ?? 0) total")
-                    .font(.callout).foregroundStyle(.secondary)
-                Spacer()
-            }
-            if let current = s?.currentFile {
-                Text(current).font(.caption.monospaced()).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-            }
-            Label("Progress stays visible in the activity bar if you leave this panel. Cancel keeps already-saved digests; re-run later to continue with remaining sessions.",
-                  systemImage: "info.circle")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var doneStep: some View {
-        let s = liveStatus
-        let phase = model.activities[.ingest]?.phase
-        let failed = s?.failed ?? 0
-        let wasCancelled = phase == .cancelled || s?.state == "cancelled"
-        let ingested = s?.processed ?? 0
-        let headline: String = {
-            if wasCancelled { return "Ingestion cancelled" }
-            if failed == 0 { return "Ingestion complete" }
-            return "Ingestion finished with failures"
-        }()
-        let icon: String = {
-            if wasCancelled { return "xmark.circle" }
-            if failed == 0 { return "checkmark.circle" }
-            return "exclamationmark.triangle"
-        }()
-        let color: Color = {
-            if wasCancelled { return Color.secondary }
-            if failed == 0 { return Brand.sage }
-            return Brand.terracotta
-        }()
-        return VStack(alignment: .leading, spacing: 14) {
-            Label(headline, systemImage: icon)
-                .font(.headline)
-                .foregroundStyle(color)
-            Text("\(ingested) memories saved" + (failed > 0 ? " · \(failed) sessions failed" : ""))
-                .font(.callout)
-            if wasCancelled {
-                Text("Already-saved digests stay in your store. Scan again to continue with sessions that were not yet processed.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if let err = s?.error {
-                Text(err).font(.caption).foregroundStyle(Brand.terracotta).textSelection(.enabled)
-            }
-            Text("Each memory ends with a provenance line pointing at the raw transcript on disk, so agents can recall the digest and open the full session when needed.")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    // MARK: - Selection helpers
-
-    private var hasSelection: Bool { !selectedPresets.isEmpty || !selectedCustom.isEmpty }
-
-    /// Read from `AppModel` rather than `sources.ingestReady` so "Check again"
-    /// unlocks the panel without reloading sources.
-    private var ingestReady: Bool { model.ingestionIsReady }
-
-    private var selectedSourcePayload: [[String: Any]] {
-        var payload: [[String: Any]] = selectedPresets.sorted().map { ["source": $0] }
-        payload += selectedCustom.sorted().map { ["source": "custom", "path": $0] }
-        return payload
-    }
-
-    private func togglePreset(_ preset: IngestFolderSummary) {
-        if selectedPresets.contains(preset.source) {
-            selectedPresets.remove(preset.source)
-        } else {
-            selectedPresets.insert(preset.source)
-        }
-    }
-
-    private func toggleCustom(_ folder: IngestFolderSummary) {
-        if selectedCustom.contains(folder.path) {
-            selectedCustom.remove(folder.path)
-        } else {
-            selectedCustom.insert(folder.path)
-        }
-    }
-
-    // MARK: - Actions
-
-    private func close() {
-        if isEmbedded {
-            model.showIngest = false
-        } else {
-            dismiss()
-        }
-    }
-
-    private func loadSources() async {
-        guard let api = model.api else { return }
-        do {
-            let loaded = try await api.ingestSources()
-            apply(sources: loaded)
-            // Preselect presets that exist and have sessions.
-            for preset in loaded.presets where preset.exists && preset.sessionCount > 0 {
-                selectedPresets.insert(preset.source)
-            }
-            await model.refreshActivityStatus()
-            // Resume whatever the Activity Center / sidecar already knows.
-            resumeFromActivity()
-        } catch {
-            if model.handleNeedsInstall(error) { return }
-            self.error = (error as? APIError)?.message ?? error.localizedDescription
-        }
-    }
-
-    /// Jump to running / done when reopening mid-flight. Returns true
-    /// when the panel was rehydrated from live activity (so callers skip the
-    /// default sources layout).
-    @discardableResult
-    private func resumeFromActivity() -> Bool {
-        if let latest = model.ingestStatus {
-            status = latest
-        }
-        return syncStepWithActivity()
-    }
-
-    @discardableResult
-    private func syncStepWithActivity() -> Bool {
-        let state = model.ingestStatus?.state
-            ?? model.activities[.ingest].map { activityState($0.phase) }
-        switch state {
-        case "running":
-            if step != .running { step = .running }
-            status = model.ingestStatus ?? status
-            return true
-        case "done", "failed", "cancelled":
-            // Only jump to done if we were already on a run step (or the
-            // activity chip is still visible) — don't override a fresh sources
-            // visit after a long-finished prior run.
-            if step == .running || model.activities[.ingest] != nil {
-                if step != .done { step = .done }
-                status = model.ingestStatus ?? status
-                return true
-            }
-            return false
-        default:
-            return false
-        }
-    }
-
-    private func activityState(_ phase: JobPhase) -> String {
-        switch phase {
-        case .running, .cancelling: return "running"
-        case .completed: return "done"
-        case .failed: return "failed"
-        case .cancelled: return "cancelled"
-        }
-    }
-
-    private func apply(sources loaded: IngestSources) {
-        sources = loaded
-        model.noteClaudeCode(loaded.claudeCode)
-        if selectedModel.isEmpty {
-            selectedModel = loaded.models.first(where: { $0.isDefault })?.model
-                ?? loaded.models.first?.model ?? ""
-        }
-        // Drop selections for folders that no longer exist.
-        let knownCustom = Set(loaded.customFolders.map(\.path))
-        selectedCustom.formIntersection(knownCustom)
+        if model.inferenceReadiness?.isOpenRouter == true { parts.append("Session text goes to OpenRouter") }
+        return parts.joined(separator: " · ")
     }
 
     private func addFolder() {
@@ -459,61 +338,176 @@ struct IngestView: View {
         panel.allowsMultipleSelection = false
         panel.message = "Choose a folder containing .jsonl session transcripts"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
-            await withBusy {
-                let loaded = try await model.api?.addIngestFolder(url.path)
-                if let loaded {
-                    apply(sources: loaded)
-                    selectedCustom.insert(url.path)
+        Task { await ingest.addFolder(url.path) }
+    }
+}
+
+/// Toggleable source pill with its session count.
+private struct SourceChip: View {
+    let title: String
+    let count: Int?
+    let isOn: Bool
+    var help: String = ""
+    var onRemove: (() -> Void)? = nil
+    let action: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isOn ? Brand.gold : Color.secondary)
+                    Text(title).font(.callout.weight(.medium))
+                    if let count {
+                        Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Remove this folder")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .glassSurface(cornerRadius: 999, tint: isOn ? Brand.gold : nil)
+        .help(help)
+    }
+}
+
+// MARK: - Running and finished
+
+@MainActor
+private struct IngestProgressView: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var ingest: IngestModel
+
+    var body: some View {
+        let status = model.ingestStatus
+        let running = ingest.phase == .running
+        let cancelling = model.activities[.ingest]?.phase == .cancelling
+        let processed = (status?.processed ?? 0) + (status?.failed ?? 0)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(headline(status: status, running: running, cancelling: cancelling), systemImage: icon(status: status, running: running))
+                        .font(.title3.bold())
+                        .foregroundStyle(color(status: status, running: running))
+                    Spacer()
+                    if running {
+                        Button("Cancel") { model.cancelActivity(.ingest) }
+                            .disabled(cancelling)
+                    } else {
+                        if !(status?.failures ?? []).isEmpty {
+                            Button("Retry \(status?.failures?.count ?? 0) Failed") { Task { await ingest.retryFailed() } }
+                                .disabled(ingest.busy || !model.ingestionIsReady)
+                        }
+                        Button("Find Duplicates") {
+                            model.hygiene.backToOverview()
+                            model.openActivity(.hygiene)
+                        }
+                            .help("Check the new memories against what you already had")
+                        Button("Pick More Sessions") { ingest.backToPick() }
+                            .brandPrimary()
+                    }
+                }
+                if running {
+                    ProgressView(value: Double(processed), total: Double(max(status?.total ?? 1, 1)))
+                        .tint(Brand.gold)
+                }
+                HStack(spacing: 6) {
+                    if status?.trigger == "auto" { Text("Auto-ingest ·").bold() }
+                    Text("\(status?.processed ?? 0) saved")
+                    if (status?.failed ?? 0) > 0 { Text("· \(status?.failed ?? 0) failed").foregroundStyle(Brand.terracotta) }
+                    Text("· \(status?.total ?? 0) total")
+                    if let cost = status?.costUsd, cost > 0 { Text("· \(Format.usd(cost)) spent") }
+                    Spacer()
+                    if running, let eta = Format.eta(startedAt: status?.startedAt, done: processed, total: status?.total ?? 0) {
+                        Text(eta)
+                    }
+                }
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                if running {
+                    Text("Runs in the background, so you can close this panel. Cancel keeps every digest already saved.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let error = status?.error ?? ingest.error {
+                    ErrorText(error)
+                }
+            }
+            .padding(20)
+            Divider()
+            results(status: status)
+        }
+    }
+
+    private func results(status: IngestStatus?) -> some View {
+        let saved = (status?.saved ?? []).reversed()
+        let failures = status?.failures ?? []
+        return List {
+            if !failures.isEmpty {
+                Section("Failed (\(failures.count))") {
+                    ForEach(failures) { failure in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(failure.title ?? (failure.filePath as NSString).lastPathComponent).lineLimit(1)
+                            Text(failure.error).font(.caption).foregroundStyle(Brand.terracotta).lineLimit(2)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            Section(saved.isEmpty ? "Saved memories appear here as they finish" : "Saved (\(saved.count))") {
+                ForEach(Array(saved)) { item in
+                    Button {
+                        Task { await model.openMemory(item.memoryId) }
+                    } label: {
+                        HStack {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(Brand.sage)
+                            Text(item.title).lineLimit(1)
+                            Spacer()
+                            Image(systemName: "arrow.up.forward.square").foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open this memory")
                 }
             }
         }
+        .listStyle(.inset)
+        .scrollContentBackground(.hidden)
     }
 
-    private func removeFolder(_ path: String) async {
-        await withBusy {
-            if let loaded = try await model.api?.removeIngestFolder(path) {
-                apply(sources: loaded)
-            }
+    private func headline(status: IngestStatus?, running: Bool, cancelling: Bool) -> String {
+        if cancelling { return "Cancelling…" }
+        if running { return "Ingesting \(status?.total ?? 0) sessions…" }
+        switch status?.state {
+        case "cancelled": return "Ingestion cancelled"
+        case "failed": return "Ingestion failed"
+        default: return (status?.failed ?? 0) > 0 ? "Finished with some failures" : "Ingestion complete"
         }
     }
 
-    private func runScan() async {
-        await withBusy {
-            guard let api = model.api else { return }
-            scan = try await api.ingestScan(sources: selectedSourcePayload)
-            step = .scanned
+    private func icon(status: IngestStatus?, running: Bool) -> String {
+        if running { return "arrow.triangle.2.circlepath" }
+        switch status?.state {
+        case "cancelled": return "xmark.circle"
+        case "failed": return "exclamationmark.triangle"
+        default: return (status?.failed ?? 0) > 0 ? "exclamationmark.triangle" : "checkmark.circle"
         }
     }
 
-    private func start() async {
-        await withBusy {
-            guard let api = model.api else { return }
-            try await api.ingestStart(sources: selectedSourcePayload, model: selectedModel)
-            status = nil
-            // Hand ownership to the Activity Center so leaving the panel is safe.
-            model.noteIngestStarted(total: scan?.pendingCount ?? 0)
-            step = .running
+    private func color(status: IngestStatus?, running: Bool) -> Color {
+        if running { return .primary }
+        switch status?.state {
+        case "cancelled": return .secondary
+        case "failed": return Brand.terracotta
+        default: return (status?.failed ?? 0) > 0 ? Brand.terracotta : Brand.sage
         }
-    }
-
-    private func withBusy(_ work: () async throws -> Void) async {
-        busy = true
-        error = nil
-        defer { busy = false }
-        do {
-            try await work()
-        } catch {
-            if model.handleNeedsInstall(error) { return }
-            self.error = (error as? APIError)?.message ?? error.localizedDescription
-        }
-    }
-
-    // MARK: - Formatting
-
-    private func formatTokens(_ tokens: Int) -> String {
-        if tokens >= 1_000_000 { return String(format: "%.1fM", Double(tokens) / 1_000_000) }
-        if tokens >= 1_000 { return String(format: "%.0fk", Double(tokens) / 1_000) }
-        return "\(tokens)"
     }
 }

@@ -44,7 +44,7 @@ struct SetupView: View {
             } else {
                 Text("Gemdex Memory").font(.largeTitle.bold())
             }
-            Text("Your memories live in ~/.gemdex on this Mac. Chat-history ingestion and memory hygiene run on your local Claude Code CLI.")
+            Text("Your memories live in ~/.gemdex on this Mac. Ingestion and cleanup use OpenRouter or your Claude Code CLI, chosen in Settings.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

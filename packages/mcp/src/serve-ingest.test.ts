@@ -41,7 +41,7 @@ let progress: IngestProgress;
 function resetFake(): void {
     calls = { scans: [], runs: [], targets: [], cancels: 0 };
     running = false;
-    progress = { state: "idle", processed: 0, failed: 0, skipped: 0, total: 0 };
+    progress = { state: "idle", processed: 0, failed: 0, skipped: 0, total: 0, saved: [], failures: [] };
 }
 resetFake();
 
@@ -49,22 +49,23 @@ const scanResult: IngestScanResult = {
     buckets: { newFiles: [], changedFiles: [], upToDate: [], skippedActive: [] },
     processableFiles: [],
     skippedTrivialFiles: [],
+    sessions: [],
     pendingCount: 3,
     estimatedInputTokens: 900,
     estimatedOutputTokens: 2400,
     estimates: [{ model: "haiku", usd: 0.01 }],
 };
 
-const fakeManager: Pick<IngestManager, "scan" | "run" | "getProgress" | "isRunning" | "cancel"> = {
-    scan(folders) {
+const fakeManager: Pick<IngestManager, "scan" | "start" | "getProgress" | "isRunning" | "cancel"> = {
+    async scan(folders) {
         calls.scans.push(folders);
         return scanResult;
     },
-    async run(options, target) {
+    async start(options, target) {
         calls.runs.push(options);
         calls.targets.push(target);
-        progress = { state: "done", processed: 2, failed: 0, skipped: 0, total: 2 };
-        return progress;
+        progress = { state: "done", processed: 2, failed: 0, skipped: 0, total: 2, saved: [], failures: [] };
+        return { total: 2, done: Promise.resolve(progress) };
     },
     getProgress() {
         return progress;
@@ -273,18 +274,20 @@ test("POST /ingest/start starts a run against the store and /ingest/status repor
         newOnly: false,
     });
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { started: true });
+    assert.deepEqual(await res.json(), { started: true, total: 2 });
     await new Promise((resolve) => setTimeout(resolve, 10));
 
     assert.equal(calls.runs.length, 1);
     assert.deepEqual(calls.runs[0], {
         folders: [{ source: "factory", path: path.join(tmpDir, ".factory", "sessions") }],
         model: "haiku",
+        files: undefined,
+        since: undefined,
     });
     assert.equal(calls.targets[0], fakeStore);
 
     const status = (await (await authed(`${base}/ingest/status`)).json()) as IngestProgress;
-    assert.deepEqual(status, { state: "done", processed: 2, failed: 0, skipped: 0, total: 2 });
+    assert.deepEqual(status, { state: "done", processed: 2, failed: 0, skipped: 0, total: 2, saved: [], failures: [] });
 });
 
 test("POST /ingest/start omits the model when none is sent", async () => {
@@ -322,6 +325,26 @@ test("POST /ingest/start validates sources before the Claude Code gate", async (
     const res = await postJson(`${base}/ingest/start`, { sources: [] });
     assert.equal(res.status, 400);
     assert.match(((await res.json()) as { error: string }).error, /'sources' must be a non-empty array/);
+});
+
+test("POST /ingest/start passes files and since, and validates them", async () => {
+    const res = await postJson(`${base}/ingest/start`, {
+        sources: [{ source: "factory" }], files: ["/a/one.jsonl"], since: 1_700_000_000_000,
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(calls.runs[0].files, ["/a/one.jsonl"]);
+    assert.equal(calls.runs[0].since, 1_700_000_000_000);
+
+    for (const [body, error] of [
+        [{ files: [] }, "'files' must be a non-empty array of strings."],
+        [{ files: ["relative.jsonl"] }, "'files' must contain absolute paths."],
+        [{ since: "yesterday" }, "'since' must be epoch milliseconds."],
+    ] as const) {
+        const bad = await postJson(`${base}/ingest/start`, { sources: [{ source: "factory" }], ...body });
+        assert.equal(bad.status, 400);
+        assert.deepEqual(await bad.json(), { error });
+    }
+    assert.equal(calls.runs.length, 1);
 });
 
 test("POST /ingest/start returns 409 while a run is in progress", async () => {
@@ -416,9 +439,19 @@ test("POST /ingest/start drives a real IngestManager with an injected digester e
         const scan = (await (await postJson(`${real.base}/ingest/scan`, { sources: [{ source: "custom", path: sessions }] })).json()) as IngestScanResult;
         assert.equal(scan.pendingCount, 1);
         assert.deepEqual(scan.estimates.map((e) => e.model), ["haiku"]);
+        assert.equal(scan.sessions.length, 1);
+        assert.deepEqual({ ...scan.sessions[0], title: undefined, estimatedInputTokens: 0 }, {
+            filePath: file, source: "custom", sessionId: "gamma", title: undefined,
+            firstTs: Date.parse("2026-01-01T00:00:00Z"), lastTs: Date.parse("2026-01-01T00:01:00Z"),
+            mtimeMs: fs.statSync(file).mtimeMs, size: fs.statSync(file).size, turnCount: 2, estimatedInputTokens: 0,
+        });
+        assert.match(scan.sessions[0].title!, /^Configure code signing for the release build/);
+        assert.ok(scan.sessions[0].title!.length <= 120);
+        assert.ok(scan.sessions[0].estimatedInputTokens > 0);
 
-        const started = await postJson(`${real.base}/ingest/start`, { sources: [{ source: "custom", path: sessions }] });
+        const started = await postJson(`${real.base}/ingest/start`, { sources: [{ source: "custom", path: sessions }], files: [file] });
         assert.equal(started.status, 200);
+        assert.deepEqual(await started.json(), { started: true, total: 1 });
         let status: IngestProgress | undefined;
         for (let i = 0; i < 100; i++) {
             status = (await (await authed(`${real.base}/ingest/status`)).json()) as IngestProgress;
@@ -430,7 +463,111 @@ test("POST /ingest/start drives a real IngestManager with an injected digester e
         assert.deepEqual(models, [undefined]);
         assert.deepEqual(store.imported.map((record) => record.id), ["chat:custom:gamma"]);
         assert.equal(store.imported[0].title, "Digest gamma");
+        assert.deepEqual(status?.saved, [{ filePath: file, memoryId: "chat:custom:gamma", title: "Digest gamma" }]);
+        assert.deepEqual(status?.failures, []);
+        assert.ok(status!.finishedAt! >= status!.startedAt!);
+
+        // A ledger-known session can never be selected again.
+        const again = await postJson(`${real.base}/ingest/start`, { sources: [{ source: "custom", path: sessions }], files: [file] });
+        assert.equal(again.status, 400);
+        assert.match(((await again.json()) as { error: string }).error, /No new, non-trivial sessions match the 1 requested file/);
+        assert.equal(store.imported.length, 1);
     } finally {
+        await real.close();
+    }
+});
+
+test("an auto-ingest run blocks manual starts (409), is labelled auto, and only takes sessions since the cutoff", async () => {
+    const sessions = path.join(tmpDir, "auto-sessions");
+    fs.mkdirSync(sessions, { recursive: true });
+    const text = "Rotate the deploy key and update the CI secret for the staging cluster. ".repeat(4);
+    const writeSession = (name: string, iso: string): string => {
+        const file = path.join(sessions, `${name}.jsonl`);
+        fs.writeFileSync(file, [
+            { type: "user", sessionId: name, timestamp: iso, message: { role: "user", content: text } },
+            { type: "assistant", sessionId: name, timestamp: iso, message: { role: "assistant", content: [{ type: "text", text }] } },
+        ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+        const old = new Date(Date.now() - 60 * 60 * 1000);
+        fs.utimesSync(file, old, old);
+        return file;
+    };
+    writeSession("before", "2026-01-01T00:00:00Z");
+    const recent = writeSession("after", "2026-03-01T00:00:00Z");
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    class BlockingDigester extends FakeDigester {
+        override async digest(session: ParsedSession): Promise<SessionDigest> {
+            await gate;
+            return super.digest(session);
+        }
+    }
+    const store = new RecordingStore();
+    const timers: Array<() => void> = [];
+    const real = await startServer({
+        store: store as unknown as MemoryBackend,
+        clientConfigStore: new ClientConfigStore({ rootDir: path.join(tmpDir, "auto-config") }),
+        ingestManager: new IngestManager({
+            ledger: new IngestLedgerStore({ rootDir: path.join(tmpDir, "auto-ledger") }),
+            createDigester: () => new BlockingDigester(),
+        }),
+        autoIngestOptions: {
+            folders: () => [{ source: "custom", path: sessions }],
+            setTimer: (callback) => { timers.push(callback); return timers.length; },
+            clearTimer: () => undefined,
+        },
+    });
+    const put = (body: unknown) => authed(`${real.base}/settings/auto-ingest`, { method: "PUT", body: JSON.stringify(body) });
+    try {
+        assert.equal((await fetch(`${real.base}/settings/auto-ingest`)).status, 401);
+        const initial = await (await authed(`${real.base}/settings/auto-ingest`)).json();
+        assert.deepEqual(initial, { enabled: false, since: 0, intervalMinutes: 60, running: false });
+        assert.equal((await put({ intervalMinutes: 10 })).status, 400);
+        assert.equal((await put({ enabled: 1 })).status, 400);
+        assert.equal((await put([true])).status, 400);
+
+        const since = Date.parse("2026-02-01T00:00:00Z");
+        const enabled = await put({ enabled: true, since, intervalMinutes: 15 });
+        assert.equal(enabled.status, 200);
+        const body = await enabled.json() as Record<string, unknown>;
+        assert.equal(body.enabled, true);
+        assert.equal(body.since, since);
+        assert.equal(body.intervalMinutes, 15);
+        assert.equal(body.pendingCount, undefined, "enabling alone does not scan or submit");
+        assert.ok(typeof body.nextRunAt === "number");
+        assert.equal(timers.length, 1);
+
+        timers[0]();
+        let status: IngestProgress | undefined;
+        for (let i = 0; i < 100; i++) {
+            status = (await (await authed(`${real.base}/ingest/status`)).json()) as IngestProgress;
+            if (status.state === "running") break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(status?.state, "running");
+        assert.equal(status?.trigger, "auto");
+        assert.equal(status?.total, 1);
+        assert.equal(((await (await authed(`${real.base}/settings/auto-ingest`)).json()) as { running: boolean }).running, true);
+
+        const manual = await postJson(`${real.base}/ingest/start`, { sources: [{ source: "custom", path: sessions }] });
+        assert.equal(manual.status, 409);
+
+        release();
+        let auto: Record<string, unknown> = {};
+        for (let i = 0; i < 100; i++) {
+            auto = await (await authed(`${real.base}/settings/auto-ingest`)).json() as Record<string, unknown>;
+            if (auto.running === false && auto.lastRunAt !== undefined) break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(auto.lastSaved, 1);
+        assert.equal(auto.lastFailed, 0);
+        assert.equal(auto.pendingCount, 0);
+        assert.deepEqual(store.imported.map((record) => record.id), ["chat:custom:after"]);
+        const done = (await (await authed(`${real.base}/ingest/status`)).json()) as IngestProgress;
+        assert.deepEqual(done.saved.map((saved) => saved.filePath), [recent]);
+        assert.equal(timers.length, 2, "the next tick is armed after the run");
+    } finally {
+        release();
         await real.close();
     }
 });

@@ -155,12 +155,13 @@ test("GET /config reports store, local model and Claude Code status", async () =
         configured: true,
         embedding: { installed: false, model: MLX_MODEL, status: "not-installed" },
         claudeCode: READY,
+        inference: { provider: "claude-code", status: "ready", model: "haiku" },
     });
 });
 
 test("GET /config has no Gemini or remote fields", async () => {
     const body = await json(await fetch(`${shared.base}/config`));
-    assert.deepEqual(Object.keys(body).sort(), ["claudeCode", "configured", "embedding"]);
+    assert.deepEqual(Object.keys(body).sort(), ["claudeCode", "configured", "embedding", "inference"]);
     assert.doesNotMatch(JSON.stringify(body), /gemini|needsKey|"remote|"mode"|activeRemote/i);
 });
 

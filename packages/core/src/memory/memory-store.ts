@@ -114,6 +114,8 @@ export interface ParentVectorData {
     createdAt: number;
     updatedAt: number;
     fullContent: string;
+    /** The text-only hygiene judge cannot compare attachment contents. */
+    attachmentCount?: number;
     /** All row vectors for this parent (chunks + attachments). */
     vectors: number[][];
 }
@@ -1083,6 +1085,7 @@ export class MemoryStore {
                 createdAt: meta.createdAt,
                 updatedAt: meta.updatedAt,
                 fullContent: meta.fullContent,
+                attachmentCount: meta.attachments.length,
                 vectors: [vector],
             });
         }

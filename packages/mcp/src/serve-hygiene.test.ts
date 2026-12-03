@@ -64,16 +64,16 @@ const scanResult: HygieneScanResult = {
     estimates: [{ model: "haiku", usd: 0 }],
 };
 
-const fakeManager: Pick<HygieneManager, "getReport" | "scan" | "run" | "getProgress" | "isRunning" | "cancel" | "apply" | "dismiss"> = {
+const fakeManager: Pick<HygieneManager, "getReport" | "scan" | "start" | "getProgress" | "isRunning" | "cancel" | "apply" | "dismiss"> = {
     getReport: () => null,
     async scan(store, threshold) {
         calls.scans.push({ store, threshold });
         return scanResult;
     },
-    async run(options, store) {
+    async start(options, store) {
         calls.runs.push({ options, store });
         progress = { state: "done", judged: 3, failed: 0, total: 3 };
-        return progress;
+        return { total: 3, done: Promise.resolve(progress) };
     },
     getProgress: () => progress,
     isRunning: () => running,
@@ -208,9 +208,9 @@ test("POST /hygiene/scan delegates with the local store and threshold, without n
 test("POST /hygiene/start kicks off a run and /hygiene/status reports it", async () => {
     const res = await postJson(`${base}/hygiene/start`, { model: "haiku", threshold: 0.8 });
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { started: true });
+    assert.deepEqual(await res.json(), { started: true, total: 3 });
     await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.deepEqual(calls.runs[0].options, { model: "haiku", threshold: 0.8 });
+    assert.deepEqual(calls.runs[0].options, { model: "haiku", threshold: 0.8, clusterIds: undefined });
     assert.equal(calls.runs[0].store, fakeMemoryStore);
 
     const status = await authed(`${base}/hygiene/status`);
@@ -240,6 +240,25 @@ test("POST /hygiene/start answers 400 while the Claude Code check is still runni
     assert.equal(res.status, 400);
     assert.match(((await res.json()) as { error: string }).error, /Memory hygiene is waiting for the Claude Code check/);
     assert.equal(calls.runs.length, 0);
+});
+
+test("POST /hygiene/start passes clusterIds and validates them", async () => {
+    const res = await postJson(`${base}/hygiene/start`, { clusterIds: ["c1", "c2"] });
+    assert.equal(res.status, 200);
+    assert.deepEqual(calls.runs[0].options.clusterIds, ["c1", "c2"]);
+
+    const bad = await postJson(`${base}/hygiene/start`, { clusterIds: [] });
+    assert.equal(bad.status, 400);
+    assert.deepEqual(await bad.json(), { error: "'clusterIds' must be a non-empty array of strings." });
+    assert.equal(calls.runs.length, 1);
+});
+
+test("POST /hygiene/dismiss accepts 150 clusters in one request", async () => {
+    const clusterIds = Array.from({ length: 150 }, (_, i) => `cluster-${i}`);
+    const res = await postJson(`${base}/hygiene/dismiss`, { clusterIds });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { dismissed: 150 });
+    assert.deepEqual(calls.dismissals[0], clusterIds);
 });
 
 test("POST /hygiene/start returns 409 while a run is in progress", async () => {
@@ -400,6 +419,8 @@ test("hygiene end to end: scan, judge, report, apply and dismiss through the sid
         assert.equal(scan.clusters.length, 1);
         assert.deepEqual(scan.clusters[0].members.map((m) => m.memoryId).sort(), [older.id, newer.id].sort());
         assert.deepEqual(scan.estimates.map((e) => e.model), ["haiku"]);
+        assert.deepEqual(scan.clusters[0].members.map((m) => m.preview),
+            ["release signing uses the developer id certificate in the keychain", "release signing uses the developer id certificate in the keychain"]);
         assert.equal(judge.clusters.length, 0, "scanning makes no model calls");
 
         assert.equal((await postJson(`${real.base}/hygiene/start`, { threshold: 0.95 })).status, 200);
@@ -409,7 +430,11 @@ test("hygiene end to end: scan, judge, report, apply and dismiss through the sid
             if (status.state === "done" || status.state === "failed") break;
             await new Promise((resolve) => setTimeout(resolve, 10));
         }
-        assert.deepEqual(status, { state: "done", judged: 1, failed: 0, total: 1 });
+        assert.equal(typeof status?.startedAt, "number");
+        assert.ok(status!.finishedAt! >= status!.startedAt!);
+        assert.deepEqual({ ...status, startedAt: 0, finishedAt: 0 }, {
+            state: "done", judged: 1, failed: 0, total: 1, startedAt: 0, finishedAt: 0,
+        });
         assert.deepEqual(models, [undefined]);
 
         const { report } = (await (await authed(`${real.base}/hygiene/report`)).json()) as { report: HygieneReport };
@@ -418,7 +443,8 @@ test("hygiene end to end: scan, judge, report, apply and dismiss through the sid
         assert.equal(finding.verdict, "duplicate");
         assert.equal(finding.supersededBy, newer.id);
 
-        const applied = await postJson(`${real.base}/hygiene/apply`, { ids: [older.id] });
+        assert.equal((await postJson(`${real.base}/hygiene/apply`, { ids: [newer.id], scannedAt: report.scannedAt })).status, 400);
+        const applied = await postJson(`${real.base}/hygiene/apply`, { ids: [older.id], scannedAt: report.scannedAt });
         assert.deepEqual(await applied.json(), { deleted: 1 });
         assert.equal(await backend.get(older.id), null);
         assert.notEqual(await backend.get(newer.id), null);
@@ -427,6 +453,61 @@ test("hygiene end to end: scan, judge, report, apply and dismiss through the sid
 
         const clusterId = report.clusters[0].clusterId;
         assert.deepEqual(await (await postJson(`${real.base}/hygiene/dismiss`, { clusterIds: [clusterId] })).json(), { dismissed: 1 });
+    } finally {
+        await real.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("hygiene report shows judged findings while the run continues, and clusterIds 400s when stale", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gemdex-hygiene-live-"));
+    const axis = (i: number) => Array.from({ length: 4 }, (_, d) => (d === i ? 1 : 0));
+    const parents = ["a", "b"].flatMap((name, i) => [1, 2].map((n) => ({
+        id: `${name}${n}`, title: `${name}${n}`, createdAt: n, updatedAt: n,
+        fullContent: `memory  ${name}${n}\n\nbody`, vectors: [axis(i)],
+    })));
+    const local = Object.create(LocalMemoryBackend.prototype) as LocalMemoryBackend;
+    Object.assign(local, { getStore: () => ({ listParentsWithVectors: async () => parents }) });
+    const releases: Array<() => void> = [];
+    const judge: Judge & { concurrency: number } = {
+        model: "haiku",
+        concurrency: 1,
+        judge: (members) => new Promise((resolve) => releases.push(() => resolve(members.map((m) => ({
+            memoryId: m.memoryId, verdict: "keep" as const, confidence: "low" as const,
+        }))))),
+    };
+    const manager = new HygieneManager({ reportStore: new HygieneReportStore({ rootDir: dir }), createJudge: () => judge });
+    const real = await startServer({ store: local, hygieneManager: manager });
+    const report = async () => ((await (await authed(`${real.base}/hygiene/report`)).json()) as { report: HygieneReport }).report;
+    const waitFor = async (check: () => boolean) => {
+        for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.ok(check());
+    };
+    try {
+        const stale = await postJson(`${real.base}/hygiene/start`, { clusterIds: ["gone"] });
+        assert.equal(stale.status, 400);
+        assert.match(((await stale.json()) as { error: string }).error, /None of the 1 requested cluster/);
+
+        const started = await postJson(`${real.base}/hygiene/start`, {});
+        assert.deepEqual(await started.json(), { started: true, total: 2 });
+        await waitFor(() => releases.length === 1);
+        let live = await report();
+        assert.equal(live.judgedAt, undefined);
+        assert.equal(live.clusters.length, 2);
+        assert.ok(live.clusters.every((c) => c.findings === undefined && c.error === undefined));
+        assert.equal(live.clusters[0].members[0].preview, "memory a2 body");
+
+        releases[0]();
+        await waitFor(() => releases.length === 2);
+        live = await report();
+        assert.equal(live.clusters.filter((c) => c.findings !== undefined).length, 1);
+        assert.equal(live.clusters.filter((c) => c.findings === undefined && c.error === undefined).length, 1);
+
+        releases[1]();
+        await waitFor(() => !manager.isRunning());
+        live = await report();
+        assert.equal(typeof live.judgedAt, "number");
+        assert.ok(live.clusters.every((c) => c.findings?.length === 2));
     } finally {
         await real.close();
         fs.rmSync(dir, { recursive: true, force: true });

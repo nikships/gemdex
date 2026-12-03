@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { envManager } from '../utils/env-manager';
+import type { StructuredRequest, StructuredResult, StructuredRunner } from './structured-runner';
 
 /**
  * Structured-output inference through the user's local Claude Code CLI
@@ -201,23 +202,11 @@ function runProcess(
     });
 }
 
-export interface ClaudeStructuredRequest {
-    systemPrompt: string;
-    /** User turn; piped over stdin so large transcripts never hit argv limits. */
-    prompt: string;
-    /** JSON Schema for the answer. The top level must be an object. */
-    schema: Record<string, unknown>;
-    model?: string;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-}
+/** The user turn is piped over stdin so large transcripts never hit argv limits. */
+export type ClaudeStructuredRequest = StructuredRequest;
 
-export interface ClaudeStructuredResult {
-    output: unknown;
-    /** Resolved model ids that served the request, from `modelUsage`. */
-    models: string[];
-    costUsd?: number;
-}
+/** `models` are the resolved model ids from the CLI's `modelUsage`. */
+export type ClaudeStructuredResult = StructuredResult;
 
 export interface ClaudeCodeRunnerOptions {
     /** Absolute path to the CLI; resolved with {@link resolveClaudeBinary} when omitted. */
@@ -237,7 +226,7 @@ function brief(text: string, max = 400): string {
  * Runs isolated `claude -p` structured-output calls. Stateless apart from the
  * resolved binary path; safe to share across concurrent calls.
  */
-export class ClaudeCodeRunner {
+export class ClaudeCodeRunner implements StructuredRunner {
     private readonly binaryPath?: string;
     private readonly timeoutMs: number;
 

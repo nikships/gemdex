@@ -16,6 +16,8 @@ struct GemdexMemoryApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(model)
+                .environmentObject(model.hygiene)
+                .environmentObject(model.ingest)
                 .environment(\.gemdexIsOLED, appearance.isOLED)
                 .preferredColorSchemeIfAvailable(appearance.colorScheme)
                 .frame(minWidth: 820, minHeight: 560)

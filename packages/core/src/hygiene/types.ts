@@ -22,6 +22,8 @@ export interface HygieneFinding {
     /** short quoted evidence: the stale claim vs the newer contradicting claim */
     evidence?: string;
     confidence: HygieneConfidence;
+    /** Present in the review response when the verdict isn't safe to apply in bulk. */
+    bulkDeleteBlock?: string;
 }
 
 /** Summary of one memory inside a candidate cluster. */
@@ -31,6 +33,13 @@ export interface HygieneClusterMember {
     createdAt: number;
     updatedAt: number;
     contentLength: number;
+    /** Absent on older reports. Attachment bytes aren't part of the judge prompt. */
+    attachmentCount?: number;
+    /**
+     * First ~280 characters of the memory's content, whitespace-collapsed.
+     * Reports written before this field existed load with `''`.
+     */
+    preview: string;
 }
 
 /** A group of similar memories found by centroid clustering. */
@@ -40,6 +49,7 @@ export interface HygieneCluster {
     members: HygieneClusterMember[];
     /** max pairwise centroid cosine similarity within the cluster */
     similarity: number;
+    /** Set once judged. A cluster with neither `findings` nor `error` is not judged yet. */
     findings?: HygieneFinding[];
     error?: string;
 }
@@ -57,7 +67,11 @@ export interface HygieneScanResult {
     estimates: ModelCostEstimate[];
 }
 
-/** The persisted hygiene report (`~/.gemdex/hygiene.json`). */
+/**
+ * The persisted hygiene report (`~/.gemdex/hygiene.json`). A run writes it as
+ * it goes, so mid-run it already holds judged findings; `judgedAt` is set when
+ * the run finishes.
+ */
 export interface HygieneReport {
     version: 1;
     scannedAt: number;
@@ -77,4 +91,7 @@ export interface HygieneProgress {
     failed: number;
     total: number;
     error?: string;
+    /** Epoch milliseconds when the current/last run started and finished. */
+    startedAt?: number;
+    finishedAt?: number;
 }

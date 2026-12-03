@@ -7,13 +7,22 @@ import UniformTypeIdentifiers
 /// Import / Storage and the backend badge.
 struct MainView: View {
     @EnvironmentObject var model: AppModel
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
-        NavigationSplitView {
-            SidebarView()
-                .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
-        } detail: {
-            DetailPane()
+        Group {
+            if model.showIngest || model.showHygiene || model.showSettings {
+                // Task panels have their own lists. Give them the window even if
+                // a restored split view would otherwise keep the memory sidebar.
+                DetailPane()
+            } else {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    SidebarView()
+                        .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
+                } detail: {
+                    DetailPane()
+                }
+            }
         }
         .navigationTitle("Gemdex Memory")
         .navigationSubtitle(model.statusText)
@@ -30,14 +39,14 @@ struct MainView: View {
             Spacer()
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Button { model.showSettings = true; model.showIngest = false; model.showHygiene = false } label: {
-                Label("Storage", systemImage: model.activities[.embedding]?.isActive == true
-                      ? "externaldrive.badge.timemachine"
-                      : "externaldrive")
+            Button { model.openSettings() } label: {
+                Label("Settings", systemImage: model.activities[.embedding]?.isActive == true
+                      ? "gearshape.arrow.triangle.2.circlepath"
+                      : "gearshape")
             }
             .help(model.activities[.embedding]?.isActive == true
                   ? "Local embedding job in progress"
-                  : "Storage & Models settings")
+                  : "Settings: AI provider, local model, appearance")
             Button {
                 model.showIngest = true
                 model.showSettings = false
@@ -92,7 +101,7 @@ struct MainView: View {
         }
         return model.ingestionIsReady
             ? "Ingest new coding-agent sessions as memories"
-            : "Claude Code must be installed and signed in before ingestion"
+            : "Set up an AI provider (OpenRouter key or Claude Code) to ingest sessions"
     }
 
     private var hygieneToolbarIcon: String {
@@ -106,7 +115,7 @@ struct MainView: View {
         }
         return model.hygieneIsReady
             ? "Find stale, duplicate, or contradicted memories"
-            : "Claude Code must be installed and signed in before hygiene analysis"
+            : "Find duplicates for free; analyzing them needs an AI provider"
     }
 
     /// The backend badge carries its own glass pill, so opt it out of the
