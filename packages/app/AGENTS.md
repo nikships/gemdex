@@ -8,10 +8,9 @@ It is a **thin HTTP client over a Node sidecar** and holds **no memory logic of
 its own** — all retrieval/embedding/storage lives in the sidecar (`gemdex serve`
 from `gemdex-mcp`, wrapping `gemdex-core` + LanceDB over the shared `~/.gemdex`
 store). The app is **local-only**: memories live in `~/.gemdex` on this Mac,
-embedded by the local EmbeddingGemma 2 model on MLX (text, images, audio and video in one vector space; no API key). It spawns
+with memory text embedded by EmbeddingGemma 2 on MLX (no API key). It spawns
 the sidecar, reads a localhost handshake, and drives a browse/create/edit/delete
-UI (memories with image/audio/video/file attachments, semantic free-text
-search and search by file, JSONL export/import). Chat-history ingestion and
+UI (text search, transcript attachments, archived media, JSONL export/import). Chat-history ingestion and
 memory hygiene use the sidecar's selected inference provider. Behavior changes belong
 in `core`/`mcp`/`server`, not here. This is Swift/SwiftUI — the repo-wide TS
 lint rules (`??` over `||`, no `eslint-disable`) do **not** apply.
@@ -32,9 +31,7 @@ lint rules (`??` over `||`, no `eslint-disable`) do **not** apply.
   `RecallResult`, ingest/hygiene DTOs, …). `Attachment.kind` is a raw string so
   legacy (`pdf`) and unknown kinds decode; inline previews are chosen from the
   mime type (`Attachment.previewKind`), everything else is a generic file.
-- `Models/MediaTypes.swift` — table of the extensions/mime types the local
-  sidecar accepts (used only to filter open panels and label files; the sidecar
-  is the authority and enforces limits), `PendingAttachment`, `SearchFile`, and
+- `Models/MediaTypes.swift` — picker allowlist for new text files, preview types for stored media, `PendingAttachment`, and
   `AttachmentUpload` (base64 wire shape).
 - `Services/SidecarManager.swift` — Node child-process lifecycle, launch-mode
   state machine, handshake parsing (the most complex file — see below).
@@ -42,11 +39,11 @@ lint rules (`??` over `||`, no `eslint-disable`) do **not** apply.
 - `Services/UpdaterController.swift` — Sparkle wrapper; real updater only under
   `#if SPARKLE_ENABLED`, otherwise a no-op that disables the menu item.
 - `Views/*` — per-screen SwiftUI: `RootView` (screen switch), `MainView`,
-  `SidebarView` (incl. Search by file… button + file chip), `DetailPane`,
-  `EditorView`, `AttachmentsSection` (Attach…, stored rows with inline
+  `SidebarView` (text query), `DetailPane`,
+  `EditorView`, `AttachmentsSection` (Attach text file…, stored rows with inline
   image/audio/video preview, caption edit, Open / Save…, remove; pending rows), `SetupView` (local model install; also hosts the
   shared `EmbeddingModelPanel`), `RecoveryView`, `LaunchOverlay`,
-  `StorageSettingsView` (Storage & Models), `IngestView`, `HygieneView`
+  `StorageSettingsView` (Storage & appearance), `IngestView`, `HygieneView`
   (memory-hygiene panel: scan → judge → review/delete/dismiss),
   `ClaudeCodeReadinessAlert` (shared Claude Code alert + `ClaudeModelCostSummary`
   list-price line), `ActivityRail` (global progress/cancel/open strip for long
@@ -107,7 +104,7 @@ Routes used by `APIClient`: `GET /health`, `GET /config`, `POST /config/check`,
 `POST /settings/embedding/migrate`, `GET|POST /memories`,
 `GET|PUT|DELETE /memories/:id`, `PATCH /memories/:id/attachments` (captions
 only), `GET /memories/:id/attachments/:attachmentId` (stream bytes),
-`POST /recall` (semantic search by text and/or attached media), `GET /export`,
+`POST /recall` (text query only), `GET /export`,
 `POST /import`, the ingestion set: `GET /ingest/sources`,
 `POST|DELETE /ingest/folders`, `POST /ingest/scan`, `POST /ingest/start`,
 `GET /ingest/status` (`trigger: manual | auto` labels scheduled runs),
@@ -116,13 +113,10 @@ ingestion of new sessions; see the
 [sidecar contract](../mcp/AGENTS.md#auto-ingest)), and the memory-hygiene set:
 `GET /hygiene/report`, `POST /hygiene/scan`, `POST /hygiene/start`,
 `GET /hygiene/status`, `POST /hygiene/cancel`, `POST /hygiene/apply`,
-`POST /hygiene/dismiss`. `PUT /memories/:id` always sends content/title and
-sends `attachments` only when files were added or removed. That list REPLACES
-the stored one, so the editor re-fetches the bytes of every kept attachment and
-re-sends them with their `id` and `caption`; `attachments: []` clears. Caption-only
-edits go through `PATCH /memories/:id/attachments` and never re-embed. Requests
-that carry media use a separate `URLSession` with a 15-minute timeout, since
-the model embeds the files before the sidecar answers.
+`POST /hygiene/dismiss`.
+
+- Omit `attachments` from a text/title-only PUT. A supplied list replaces all attachments (`[]` clears). When adding/removing a file, re-send the original id, MIME type and bytes of **every** kept attachment (including archived media), plus its caption. The sidecar distinguishes retained files from new uploads. Abandon the save if any kept file cannot be read; never filter the replacement list through the picker allowlist.
+- Caption-only edits use `PATCH /memories/:id/attachments` without a content PUT or blob upload. File transfers use a separate session with a 15-minute timeout.
 
 ## Readiness gates
 
@@ -143,16 +137,14 @@ sidecar gates ingest/hygiene start on it, so run buttons should follow
 
 ### Local embedding model
 
-`SetupView` and the **Storage & Models** panel share `EmbeddingModelPanel`:
+`SetupView` and the **Storage & appearance** panel share `EmbeddingModelPanel`:
 status (`not-installed | installed | installing | migrating | error`), model id,
-message, and determinate progress. `POST /settings/embedding/install`
-(~1.5 GB download, ~1.9 GB on disk: the full mlx-vlm runtime with vision and audio; Apple Silicon only) requires a confirmation alert, answers
+message, and determinate progress. `POST /settings/embedding/install` installs the lightweight text-only runtime and model on Apple Silicon. Upgrading from multimodal EmbeddingGemma 2 keeps existing Gemma text vectors. Install requires a confirmation alert, answers
 `202`, and is polled through `GET /settings/embedding`; `409` means a job is
 already running and the app reconciles by polling. When it finishes,
 `syncConfigGate()` re-runs so a fresh install mounts the manager.
 
-`EmbeddingStatus.legacyMemories` (optional, present once installed) counts
-memories still in an older (BGE-M3 or Gemini) index. When it is > 0, Storage & Models shows
+`EmbeddingStatus.legacyMemories` counts distinct memories in older BGE-M3/Gemini indexes or with obsolete Gemma media rows. A positive count turns the toolbar badge into **Finish library upgrade…**, a link to Storage & appearance, never an automatic migration. Gate duplicate scans on `requiresReembedding` instead: older model indexes block scans and recall, Gemma media cleanup alone blocks neither. For sidecars without the flag, block scans on a positive count. Read both fields from `GET /settings/embedding` when the manager opens; retain them across cheap `/config` probes. The panel shows
 a notice with a confirmed **Migrate N memories** button that calls
 `POST /settings/embedding/migrate`. It behaves like install: `202` with
 `status: "migrating"` and `completed`/`total` counters, polled through
@@ -182,7 +174,7 @@ Ingest, hygiene, JSON import, and local model install/migrate are tracked on
 and rendered by
 `ActivityRail`, a glass card pinned to the bottom of `DetailPane` (never under
 the toolbar or over the sidebar). A job's row is hidden while its own panel
-(Ingest, Hygiene, Storage & Models) is open, since that panel already shows
+(Ingest, Hygiene, Storage & appearance) is open, since that panel already shows
 progress and Cancel. Closing a panel never cancels the job
 or hides progress. The rail exposes **Cancel** (cooperative: sidecar
 `/ingest/cancel` + `/hygiene/cancel`, import batch boundary) and **Show/Review**
@@ -211,26 +203,13 @@ binary directly (not `open`) against a local sidecar build with
   typing; pressing Return runs semantic free-text recall via `POST /recall`
   (`AppModel.runSearch` → `searchState`), listing the parent-document hybrid
   ranking. Editing or clearing the query returns to the local title filter.
-  **Search by file…** sets `AppModel.searchFile` (image/audio/video only) and
-  runs recall with it as an attachment plus any typed text as `query`; while a
-  file is active, editing the text does not drop results (Return re-runs) and
-  the chip's clear button removes the file.
 - The sidecar child is killed on app quit and must never outlive the app.
 - Sidecar bootstrap downloads happen **only** through explicit
   `bootstrap(install: true)`; MLX runtime/model downloads separately require the
-  confirmed install action in Setup or Storage & Models. Neither happens
+  confirmed install action in Setup or Storage & appearance. Neither happens
   silently.
-- Attachments are created and edited from the editor (Attach…). The open
-  panels are deliberately not type-filtered: `MediaTypes.rejection(for:)`
-  refuses unsupported extensions (PDF gets its own "not supported locally"
-  message) with an inline explanation instead of greying files out. Per-memory
-  counts, per-file size and audio length limits are enforced by the sidecar
-  (400) and its message is shown as-is. One request body is capped at 256 MiB
-  and attachments travel as base64, so `EditorModel` checks the total
-  (`MediaTypes.requestSizeProblem`) before sending; a sidecar 413 is also
-  shown as a readable message. Previews load bytes via
-  `GET /memories/:id/attachments/:attachmentId` (audio/video go through a temp
-  file for AVKit); a memory may be saved with no text when it has attachments.
+- New attachments are stored text files (`.txt`, `.json`, `.jsonl`, `.ndjson`); the sidecar enforces limits. Mirror these extensions in the picker and check them in `EditorModel.addPending`. Check total base64 size before sending. A memory with attachments and no body may still be saved.
+- Archive bytes are not searchable. Preserve previews and Open / Save… via `GET /memories/:id/attachments/:attachmentId`, and keep archive bytes in JSONL exports.
 - Sparkle/updater code is gated behind `#if SPARKLE_ENABLED`; dev/CI builds need
   no Sparkle framework.
 - Release DMGs bundle their own Node runtime + sidecar under

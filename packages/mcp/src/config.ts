@@ -28,20 +28,20 @@ export function createConfig(getEnv: EnvGetter = defaultEnvGetter): GemdexConfig
 export function logConfigurationSummary(config: GemdexConfig): void {
     console.log(`[MCP] 🧠 Starting Gemdex Memory MCP Server`);
     console.log(`[MCP]   Server: ${config.name} v${config.version}`);
-    console.log(`[MCP]   Embedding: local EmbeddingGemma 2 (MLX)`);
+    console.log(`[MCP]   Embedding: local text-only EmbeddingGemma 2 (MLX)`);
     console.log(`[MCP]   LanceDB Path: ${config.lancedbPath || '[default: ~/.gemdex/lance]'}`);
 }
 
 export function showHelpMessage(): void {
     console.log(`
-Gemdex — local memory layer for AI coding agents (on-device EmbeddingGemma 2 embeddings + LanceDB)
+Gemdex — local memory layer for AI coding agents (on-device text embeddings + LanceDB)
 
 Usage:
-  npx gemdex-mcp install           Install the managed EmbeddingGemma 2 MLX runtime
-                                   and model (Apple Silicon only; explicit ~1.45 GB
-                                   download).
-  npx gemdex-mcp migrate           Re-embed memories saved by earlier BGE-M3 or
-                                   Gemini-based releases into the current model.
+  npx gemdex-mcp install           Download the managed MLX runtime and text-only
+                                   EmbeddingGemma 2 model (Apple Silicon only).
+  npx gemdex-mcp migrate           Remove obsolete media vectors and index titles
+                                   for media-only memories; migrate older BGE-M3
+                                   and Gemini text into the local index.
   npx gemdex-mcp status            Show local model, Claude Code and store status.
   npx gemdex-mcp@latest            Start the MCP server (stdio) exposing save_memory,
                                    recall, get_memory, update_memory, report_outcome,

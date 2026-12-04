@@ -18,7 +18,7 @@ import {
     ListToolsRequestSchema,
     CallToolRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
-import { MemoryBackend, MemoryStatsStore } from "gemdex-core";
+import { LOCAL_ATTACHMENT_LIMITS, LOCAL_SUPPORTED_MIME_TYPES, MemoryBackend, MemoryStatsStore } from "gemdex-core";
 
 import { createConfig, logConfigurationSummary, showHelpMessage, GemdexConfig } from "./config.js";
 import { createMemoryBackend } from "./memory.js";
@@ -36,20 +36,19 @@ const SERVER_INSTRUCTIONS = [
     '- Call `save_memory` proactively when you learn durable, cross-session facts (root causes, conventions, setup/deploy steps, user-shared paths or credentials, non-obvious gotchas). Skip one-off task notes and facts easily read from the current workspace.\n' +
     '- Call `update_memory` to fix outdated memories in place or consolidate duplicates flagged by `save_memory`. Prefer `update_memory` over `delete_memory`; confirm with the user before deleting when intent is unclear.\n' +
     '- Call `report_outcome` once after acting on a memory opened with `get_memory` when the outcome is clear (`worked`, `failed`, or `stale`).',
-    'Attachments: pass a local file `path` rather than inline base64 `data`. Images, audio, and video are searchable; text/JSON/JSONL files are stored without search indexing; PDFs are not supported.',
+    'Local search indexes memory text. Store transcripts as text/JSON/JSONL attachments using a local file `path`; put searchable facts in `content`.',
 ].join('\n\n');
 
 const SAVE_MEMORY_DESCRIPTION = [
     'Save a new memory to the user\'s global store, searchable across every repo and session. Call proactively as you work without waiting to be asked, or when the user asks to remember something.',
     'Save durable, reusable knowledge: hard-won fixes and root causes, project conventions, architecture decisions, setup/build/deploy steps, user-shared paths or credentials, and non-obvious gotchas. Skip one-off task notes and facts easily derived from the current workspace.',
-    'Provide `content`, at least one attachment, or both. Images, audio, and video attachments are indexed from their bytes; text/JSON/JSONL attachments are stored without indexing, so put searchable facts in `content`. Add a `caption` on audio files to improve keyword recall. PDFs are not supported. Every attachment can be read later with `read_attachment`.',
+    'Provide `content`, a text/JSON/JSONL attachment, or both. Attachment bytes are stored for `read_attachment`, not indexed.',
     'Returns the new memory `id`. If the result includes a "⚠ similar existing memories already stored" block, inspect the listed IDs with `get_memory` and consolidate with `update_memory` (or confirm with the user which should win) instead of leaving duplicates.',
 ].join('\n\n');
 
 const RECALL_DESCRIPTION = [
-    'Search the user\'s global memory store by natural-language query, example media files, or both, returning up to 10 ranked hits as titles and IDs only (never full bodies).',
+    'Search the user\'s global memory store by text query, returning up to 10 ranked hits as titles and IDs only (never full bodies).',
     'Call proactively at the start of a task, before debugging, configuring tools or environments, making convention decisions, or asking the user for information they may have shared before. Checking is cheap, and returning no relevant hits is normal.',
-    'Pass `attachments` (image, audio, or video via local `path`) with or without `query` to match a file against stored text and media. Text files are not accepted as query attachments.',
     'Results include a track-record line when prior outcome stats exist. Call `get_memory` with a hit\'s `id` only for titles that look relevant to the current task.',
 ].join('\n\n');
 
@@ -72,7 +71,7 @@ const REPORT_OUTCOME_DESCRIPTION = [
 ].join('\n\n');
 
 const READ_ATTACHMENT_DESCRIPTION = [
-    'Read an attachment stored on a memory: text/JSON/JSONL as UTF-8, PNG/JPEG/WebP/GIF images up to 5 MB as a viewable image block, and other binary media as base64.',
+    'Read an attachment stored on a memory: text/JSON/JSONL as UTF-8, archived PNG/JPEG/WebP/GIF images up to 5 MiB as a viewable image block, and other archived binary media as base64.',
     'Call after `get_memory` lists attachments on a memory, especially chat digests with a `file` attachment captioned "Full transcript (source file)". Prefer this over opening a transcript\'s original filesystem path, which may have moved or been deleted since ingestion.',
 ].join('\n\n');
 
@@ -90,11 +89,12 @@ const ATTACHMENT_ITEM_SCHEMA = {
     properties: {
         path: {
             type: "string",
-            description: "Local file path (absolute, ~/, cwd-relative, or file:// URL) to an image (.png .jpg .webp .gif), audio (.wav .mp3 .m4a .flac .aac .aiff), video (.mp4 .mov .m4v .webm), or text (.txt .json .jsonl .ndjson) file. Preferred over 'data'; mutually exclusive with 'data'.",
+            description: "Local file path (absolute, ~/, cwd-relative, or file:// URL) to a .txt, .json, .jsonl or .ndjson file. Preferred over 'data'; infers 'mimeType' from the extension.",
         },
         mimeType: {
             type: "string",
-            description: "MIME type, e.g. 'image/png', 'audio/mpeg', 'video/mp4', 'text/plain'. Required with 'data'; optional with 'path'.",
+            enum: LOCAL_SUPPORTED_MIME_TYPES,
+            description: "MIME type of the text file. Required with 'data'; optional with 'path'.",
         },
         data: {
             type: "string",
@@ -102,10 +102,10 @@ const ATTACHMENT_ITEM_SCHEMA = {
         },
         caption: {
             type: "string",
-            description: "Optional short description or transcript summary for this attachment; adds keyword matching (especially helpful for audio).",
+            description: "Optional short description shown by 'get_memory'.",
         },
     },
-    anyOf: [
+    oneOf: [
         { required: ["path"] },
         { required: ["data", "mimeType"] },
     ],
@@ -113,50 +113,14 @@ const ATTACHMENT_ITEM_SCHEMA = {
 
 const SAVE_ATTACHMENTS_SCHEMA = {
     type: "array",
-    description:
-        "Optional files stored with the memory. Pass a local file 'path' (preferred; avoids large base64 arguments and infers 'mimeType' from the extension) or inline base64 'data' with 'mimeType'. " +
-        "Images, audio, and video are searchable; text/JSON/JSONL are stored only; PDFs are rejected. " +
-        "Limits per memory: 8 images, 4 audio (max 5 min each), 2 videos (max 10 min each), 4 text files; 100 MiB per file.",
+    maxItems: LOCAL_ATTACHMENT_LIMITS.maxFiles,
+    description: `Optional text/JSON/JSONL files stored without embedding; up to ${LOCAL_ATTACHMENT_LIMITS.maxBytesPerAttachment / (1024 * 1024)} MiB per file.`,
     items: ATTACHMENT_ITEM_SCHEMA,
 } as const;
 
 const UPDATE_ATTACHMENTS_SCHEMA = {
-    type: "array",
-    description:
-        "Optional replacement files for the memory. Omit to keep existing attachments; pass [] to clear them. " +
-        "Pass a local file 'path' (preferred; avoids large base64 arguments and infers 'mimeType' from the extension) or inline base64 'data' with 'mimeType'. " +
-        "Images, audio, and video are searchable; text/JSON/JSONL are stored only; PDFs are rejected. " +
-        "Limits per memory: 8 images, 4 audio (max 5 min each), 2 videos (max 10 min each), 4 text files; 100 MiB per file.",
-    items: ATTACHMENT_ITEM_SCHEMA,
-} as const;
-
-// Example media for recall: the same path-or-data items, without captions.
-const RECALL_ATTACHMENTS_SCHEMA = {
-    type: "array",
-    description:
-        "Optional example image, audio, or video files to search by, matched against stored text and media. " +
-        "Pass a local file 'path' (preferred) or inline base64 'data' with 'mimeType'. Text files are not supported.",
-    items: {
-        type: "object",
-        properties: {
-            path: {
-                type: "string",
-                description: "Local file path (absolute, ~/, cwd-relative, or file:// URL) to an image, audio, or video file. Mutually exclusive with 'data'.",
-            },
-            mimeType: {
-                type: "string",
-                description: "MIME type, e.g. 'image/png', 'audio/mpeg', 'video/mp4'. Required with 'data'; optional with 'path'.",
-            },
-            data: {
-                type: "string",
-                description: "Base64-encoded file bytes. Mutually exclusive with 'path'.",
-            },
-        },
-        anyOf: [
-            { required: ["path"] },
-            { required: ["data", "mimeType"] },
-        ],
-    },
+    ...SAVE_ATTACHMENTS_SCHEMA,
+    description: `${SAVE_ATTACHMENTS_SCHEMA.description} Replaces all attachments. Omit to keep existing files, including archived media; pass [] to clear them.`,
 } as const;
 
 class GemdexMemoryServer {
@@ -203,11 +167,12 @@ class GemdexMemoryServer {
                         properties: {
                             query: {
                                 type: "string",
-                                description: "Natural-language search query, e.g. 'deploy script staging host'. Optional when 'attachments' is provided.",
+                                minLength: 1,
+                                description: "Natural-language search query, e.g. 'deploy script staging host'.",
                             },
-                            attachments: RECALL_ATTACHMENTS_SCHEMA,
                         },
-                        required: [],
+                        required: ["query"],
+                        additionalProperties: false,
                     },
                 },
                 {

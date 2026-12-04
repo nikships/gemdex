@@ -216,7 +216,7 @@ test('install surfaces installer refusals and never reports success', async () =
     const result = await run(['install']);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /Error: .*(already in progress|Apple Silicon)/);
-    assert.doesNotMatch(result.stdout, /Local model installed/);
+    assert.equal(result.stdout, '');
 });
 
 test('migrate refuses before the local model is installed', async () => {
@@ -239,7 +239,7 @@ test('status reports store path, model state and Claude Code readiness', async (
     assert.equal(result.code, 0);
     assert.match(result.stdout, new RegExp(`Store: ${path.join(rootDir, 'lance').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
     assert.match(result.stdout, new RegExp(`Local model: not-installed \\(${MLX_MODEL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)`));
-    assert.doesNotMatch(result.stdout, /Legacy memories/);
+    assert.doesNotMatch(result.stdout, /Memories awaiting index migration/);
     assert.match(result.stdout, /Claude Code \(ingestion \+ hygiene\): ready \(2\.1\.0\) at \/opt\/claude/);
 });
 
@@ -271,7 +271,7 @@ test('status points at migrate when legacy Gemini memories remain', async () => 
     const result = await run(['status'], { checkClaudeCode: ready });
     assert.equal(result.code, 0);
     assert.match(result.stdout, /Local model: installed/);
-    assert.match(result.stdout, /Legacy memories awaiting migration: 3 — run npx gemdex-mcp migrate/);
+    assert.match(result.stdout, /Memories awaiting index migration: 3 — run npx gemdex-mcp migrate/);
 });
 
 test('status probes the configured claude binary when no checker is injected', async () => {

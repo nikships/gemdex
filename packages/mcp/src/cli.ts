@@ -55,11 +55,12 @@ Usage:
   gemdex backfill-transcripts [--force] [--dry-run]
   gemdex ingest-history [--source claude|factory|codex|antigravity|PATH]... [--model MODEL] [--dry-run]
 
-install downloads the managed Python/MLX runtime and the pinned EmbeddingGemma 2
-model (Apple Silicon only, ~1.45 GB). It is the only step that downloads anything.
+install downloads the managed Python/MLX runtime and pinned text-only EmbeddingGemma 2
+model (Apple Silicon only). Embedding runs offline after installation.
 
-migrate re-embeds memories saved by earlier BGE-M3 or Gemini-based releases into
-the current model. Their text, titles, timestamps and attachment files are kept.
+migrate removes obsolete media vectors, adds a searchable title for media-only
+memories, and re-indexes text from older BGE-M3 or Gemini stores. Existing
+EmbeddingGemma 2 text vectors, attachment files and timestamps are preserved.
 
 backfill-transcripts re-imports digest memories that only have a path footer,
 attaching the full transcript blob. Missing files are skipped with a message.
@@ -227,14 +228,14 @@ export async function runCli(args: string[], dependencies: CliDependencies = {})
         if (command === 'install') {
             if (args.length !== 1) throw new Error('Usage: npx gemdex-mcp install');
             await installLocalModel(store, (message) => io.stderr(`${message}\n`));
-            io.stdout('Local model installed. Run npx gemdex-mcp migrate if you have memories from an earlier Gemdex release.\n');
+            io.stdout('Local text model installed. No memories were migrated. If you are upgrading, run npx gemdex-mcp status to check for pending index migration.\n');
             return 0;
         }
 
         if (command === 'migrate') {
             if (args.length !== 1) throw new Error('Usage: npx gemdex-mcp migrate');
             await migrateLegacyMemories(store, (completed, total) => io.stderr(`Migrating memories: ${completed}/${total}\n`));
-            io.stdout('Migration complete. Every memory is now searchable with the local model.\n');
+            io.stdout('Migration complete. Memory text is indexed; archived media remains readable but is not indexed.\n');
             return 0;
         }
 
@@ -243,7 +244,7 @@ export async function runCli(args: string[], dependencies: CliDependencies = {})
             io.stdout(`Store: ${store.getEnv('LANCEDB_PATH') ?? '~/.gemdex/lance'}\n`);
             io.stdout(`Local model: ${model.status} (${model.model})\n`);
             if ((model.legacyMemories ?? 0) > 0) {
-                io.stdout(`Legacy memories awaiting migration: ${model.legacyMemories} — run npx gemdex-mcp migrate\n`);
+                io.stdout(`Memories awaiting index migration: ${model.legacyMemories} — run npx gemdex-mcp migrate\n`);
             }
             const service = openRouterService(store, dependencies);
             if (service.provider() === 'openrouter') {

@@ -13,8 +13,11 @@ struct SetupView: View {
                 ActivityRail(hiding: .embedding)
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Install the local embedding model").font(.title3.bold())
-                        Text("Gemdex embeds memories on this Mac with EmbeddingGemma 2 running on MLX. Nothing leaves your machine, and no API key is needed. The download is about 1.5 GB (about 1.9 GB on disk) and runs once.")
+                        Text("Set up local text search").font(.title3.bold())
+                        Text("Install the lightweight text-only runtime for EmbeddingGemma 2. Memory text is indexed on this Mac with MLX. Search needs no API key.")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Upgrading? Gemdex keeps your existing EmbeddingGemma 2 text index. Stored media stays available to open or export, but search no longer matches its contents.")
                             .font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -120,26 +123,39 @@ struct EmbeddingModelPanel: View {
             Button("Cancel", role: .cancel) {}
             Button("Download & install") { Task { await model.startEmbeddingJob(.install) } }
         } message: {
-            Text("Downloads the MLX runtime and the EmbeddingGemma 2 model (about 1.5 GB to download, 1.9 GB on disk) to this Mac. Requires Apple Silicon. Keep Gemdex running until it finishes.")
+            Text("Downloads the EmbeddingGemma 2 weights (288 MB) plus the text-only runtime to this Mac. Keep Gemdex open until installation finishes.")
         }
         .alert(migrateTitle, isPresented: $confirmMigration) {
             Button("Cancel", role: .cancel) {}
             Button("Migrate") { Task { await model.startEmbeddingJob(.migrate) } }
         } message: {
-            Text("Re-embeds memories saved with an earlier embedding model so they show up in search. This can take a while; keep Gemdex running.")
+            Text("\(migrationDetail) Keep Gemdex open until migration finishes.")
         }
     }
 
     private var migrateTitle: String {
         let n = model.legacyMemoryCount
-        return "Migrate \(n) \(n == 1 ? "memory" : "memories") to the local model?"
+        return "Update the text index for \(n) \(n == 1 ? "memory" : "memories")?"
+    }
+
+    private var migrationDetail: String {
+        switch model.embeddingStatus?.requiresReembedding {
+        case false:
+            return "Text search and duplicate scans already work. Migration removes obsolete media entries and makes media-only memories searchable by title. Attached files are kept."
+        case true:
+            return "Migrate the older index to enable text search and duplicate scans. Migration also removes any obsolete media entries and makes media-only memories searchable by title. Existing Gemma text vectors and attached files are kept."
+        case nil:
+            return "Migration converts any older model indexes and removes obsolete media entries. Memories with only media become searchable by title. Existing Gemma text vectors and attached files are kept."
+        }
     }
 
     private func legacyNotice(count: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("\(count) \(count == 1 ? "memory is" : "memories are") still in an older embedding index and will not appear in search until re-embedded.",
+            Label("\(count) \(count == 1 ? "memory needs" : "memories need") a text index update",
                   systemImage: "arrow.triangle.2.circlepath")
-                .font(.callout)
+                .font(.callout.bold())
+            Text(migrationDetail)
+                .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Button("Migrate \(count) \(count == 1 ? "memory" : "memories")…") { confirmMigration = true }
                 .brandPrimary()

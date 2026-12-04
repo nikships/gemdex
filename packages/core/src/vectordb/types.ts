@@ -141,8 +141,9 @@ export interface VectorDatabase {
      * Delete documents
      * @param collectionName Collection name
      * @param ids Document ID array
+     * @param filter Optional additional scope, e.g. the parent of obsolete rows
      */
-    delete(collectionName: string, ids: string[]): Promise<void>;
+    delete(collectionName: string, ids: string[], filter?: string): Promise<void>;
 
     /**
      * Query documents with filter conditions

@@ -159,6 +159,10 @@ final class HygieneModel: ObservableObject {
                 return
             }
             if phase == .review, let report = loaded.report { merge(report: report) }
+            // The panel can open before the manager's first index check finishes.
+            if app?.embeddingStatus?.legacyMemories == nil && app?.embeddingIsBusy == false {
+                await app?.refreshEmbeddingStatus()
+            }
             if phase == .loading { phase = .overview }
             if phase == .overview && scan == nil && !scanning && canScan {
                 await runScan()
@@ -170,12 +174,14 @@ final class HygieneModel: ObservableObject {
         }
     }
 
-    /// Hygiene needs every memory in the current embedding index.
-    var legacyMemories: Int { app?.embeddingStatus?.legacyMemories ?? 0 }
-    var canScan: Bool { legacyMemories == 0 }
+    /// Pending Gemma media cleanup doesn't prevent comparing current text vectors.
+    var canScan: Bool {
+        if let required = app?.embeddingStatus?.requiresReembedding { return !required }
+        return (app?.legacyMemoryCount ?? 0) == 0 // Older sidecars report only a count.
+    }
 
     func runScan() async {
-        guard let api = app?.api else { return }
+        guard canScan, let api = app?.api else { return }
         scanGeneration += 1
         let generation = scanGeneration
         scanning = true

@@ -13,11 +13,9 @@ import { BlobStore, FileBlobStore } from './blob-store';
 import {
     AttachmentLimits,
     AttachmentValidationError,
-    DEFAULT_ATTACHMENT_LIMITS,
+    LEGACY_ATTACHMENT_LIMITS,
     LOCAL_ATTACHMENT_LIMITS,
     SUPPORTED_MIME_TYPES,
-    ValidatedAttachment,
-    isEmbeddableAttachmentKind,
     mimeToKind,
     validateAttachments,
 } from './attachment-validator';
@@ -41,7 +39,7 @@ import {
 } from './types';
 export type { AttachmentBytes } from './types';
 
-/** The local index (EmbeddingGemma 2 via MLX, 768 dimensions): text chunks and media in one space. */
+/** The local text index (EmbeddingGemma 2 via MLX, 768 dimensions). */
 export const LOCAL_TEXT_COLLECTION = 'memories_mlx_embeddinggemma2_8bit';
 /** The index written by earlier BGE-M3 MLX releases (1024 dimensions). */
 export const LEGACY_BGE_M3_COLLECTION = 'memories_mlx_bge_m3_8bit';
@@ -49,6 +47,9 @@ export const LEGACY_BGE_M3_COLLECTION = 'memories_mlx_bge_m3_8bit';
 export const LEGACY_GEMINI_COLLECTION = 'memories';
 const DEFAULT_PREVIEW_LENGTH = 200;
 const LIST_FETCH_LIMIT = 100000;
+// Compare against the *row's own parent*: portable parent ids may contain ::att::.
+const MEDIA_ROWS = "starts_with(id, concat(relativePath, '::att::'))";
+const TEXT_ROWS = `NOT ${MEDIA_ROWS}`;
 /** Reciprocal Rank Fusion constant for the hybrid (dense + BM25) text path. */
 const RECALL_RRF_K = 100;
 /** Texts per embedding request; the MLX worker caps a batch at 16. */
@@ -69,9 +70,9 @@ const SIMILAR_MAX_RESULTS = 3;
  * are reused as typed, filterable storage slots:
  *
  *   id            -> `${parentId}::${chunkIndex}`       (text chunk row)
- *                 -> `${parentId}::att::${attachIndex}` (image/audio/video row)
- *   vector        -> chunk text or media embedding
- *   content       -> chunk text, or a media row's caption/title (the BM25 target)
+ *                 -> `${parentId}::att::${attachIndex}` (obsolete media row)
+ *   vector        -> chunk text embedding
+ *   content       -> chunk text (the BM25 target)
  *   relativePath  -> parentId        (filterable: get / list / delete grouping)
  *   startLine     -> chunk/attachment index
  *   endLine       -> chunk/attachment count
@@ -81,8 +82,7 @@ const SIMILAR_MAX_RESULTS = 3;
  * Recall ranks chunks then resolves + dedupes back to whole parent memories,
  * so the caller never receives a fragment (the "parent document retriever"
  * pattern). Attachment bytes live in the BlobStore and their metadata rides
- * along in `metadata.attachments`. Image/audio/video attachments also get one
- * row each, embedded from their bytes; blob-only `file` attachments never do.
+ * along in `metadata.attachments`. No attachment bytes are indexed.
  */
 interface StoredAttachment {
     /** Stable within the parent memory (the attachment's index as a string). */
@@ -104,8 +104,7 @@ interface ParentMeta {
 }
 
 /**
- * One parent memory with every stored row vector it owns (text chunks +
- * attachments). Used by the hygiene feature to cluster similar memories
+ * One parent memory with every text vector it owns. Used by hygiene to cluster similar memories
  * from the vectors already in LanceDB, without any embedding API calls.
  */
 export interface ParentVectorData {
@@ -116,7 +115,7 @@ export interface ParentVectorData {
     fullContent: string;
     /** The text-only hygiene judge cannot compare attachment contents. */
     attachmentCount?: number;
-    /** All row vectors for this parent (chunks + attachments). */
+    /** Text chunk vectors (or the title vector of an attachment-only parent). */
     vectors: number[][];
 }
 
@@ -170,7 +169,7 @@ export class MemoryStore {
         this.chunkOptions = config.chunkOptions ?? {};
         this.blobStore = config.blobStore ?? new FileBlobStore();
         this.attachmentLimits = config.attachmentLimits ?? LOCAL_ATTACHMENT_LIMITS;
-        this.preserveLimits = MemoryStore.widenLimits(this.attachmentLimits, DEFAULT_ATTACHMENT_LIMITS);
+        this.preserveLimits = MemoryStore.widenLimits(this.attachmentLimits, LEGACY_ATTACHMENT_LIMITS);
     }
 
     /**
@@ -191,13 +190,6 @@ export class MemoryStore {
             maxPdfPages: Math.max(a.maxPdfPages, b.maxPdfPages),
             mimeTypes: [...new Set([...(a.mimeTypes ?? SUPPORTED_MIME_TYPES), ...(b.mimeTypes ?? SUPPORTED_MIME_TYPES)])],
         };
-    }
-
-    /** True when this store embeds an attachment of this kind and mimeType from its bytes. */
-    private embedsAttachment(att: { kind: AttachmentKind; mimeType: string }): boolean {
-        return this.embedding.isMultimodal() &&
-            isEmbeddableAttachmentKind(att.kind) &&
-            (this.attachmentLimits.mimeTypes ?? SUPPORTED_MIME_TYPES).includes(att.mimeType.toLowerCase());
     }
 
     private getIsHybrid(): boolean {
@@ -244,10 +236,6 @@ export class MemoryStore {
         return `${parentId}::${chunkIndex}`;
     }
 
-    private static attachmentRowId(parentId: string, attachmentIndex: number): string {
-        return `${parentId}::att::${attachmentIndex}`;
-    }
-
     private static escapeLiteral(value: string): string {
         return value.replace(/'/g, "''");
     }
@@ -279,73 +267,6 @@ export class MemoryStore {
             fileExtension: '',
             metadata: record,
         }));
-    }
-
-    /**
-     * One row per embedded image/audio/video attachment. Blob-only `file`
-     * attachments live in parent metadata + BlobStore and never enter the
-     * vector table (no dense/BM25 pollution from multi-MB transcripts).
-     */
-    private buildAttachmentRows(
-        parentId: string,
-        stored: StoredAttachment[],
-        vectorsByStoredIndex: Map<number, EmbeddingVector>,
-        meta: ParentMeta,
-    ): VectorDocument[] {
-        const record = this.metaToRecord(meta);
-        const rows: VectorDocument[] = [];
-        for (let index = 0; index < stored.length; index++) {
-            const vector = vectorsByStoredIndex.get(index);
-            if (!vector) continue;
-            rows.push({
-                id: MemoryStore.attachmentRowId(parentId, index),
-                vector: vector.vector,
-                // BM25 text for a media row is its caption, falling back to the title.
-                content: stored[index].caption ?? meta.title,
-                relativePath: parentId,
-                startLine: index,
-                endLine: stored.length,
-                fileExtension: '',
-                metadata: record,
-            });
-        }
-        return rows;
-    }
-
-    /** Embed media one request at a time: a single video can take the worker seconds. */
-    private async embedMedia(
-        attachments: { mimeType: string; bytes: Buffer }[],
-        purpose: 'document' | 'query',
-    ): Promise<EmbeddingVector[]> {
-        const vectors: EmbeddingVector[] = [];
-        for (const att of attachments) {
-            const content = [{ inlineData: { mimeType: att.mimeType, data: att.bytes.toString('base64') } }];
-            vectors.push(...await (purpose === 'query'
-                ? this.embedding.embedQueryContentBatch(content)
-                : this.embedding.embedContentBatch(content)));
-        }
-        return vectors;
-    }
-
-    /**
-     * Embed already-stored media one at a time, leaving out any file the model
-     * cannot decode: an old blob must not block editing, restoring or migrating
-     * its memory. A skipped file stays a readable blob that is not searchable.
-     */
-    private async embedStoredMedia(
-        attachments: { mimeType: string; bytes: Buffer }[],
-    ): Promise<(EmbeddingVector | undefined)[]> {
-        const vectors: (EmbeddingVector | undefined)[] = [];
-        for (const att of attachments) {
-            try {
-                vectors.push((await this.embedMedia([att], 'document'))[0]);
-            } catch (error) {
-                console.warn(`[MemoryStore] Keeping a ${att.mimeType} attachment unsearchable: ${
-                    error instanceof Error ? error.message : String(error)}`);
-                vectors.push(undefined);
-            }
-        }
-        return vectors;
     }
 
     private async embedChunks(chunks: string[]): Promise<EmbeddingVector[]> {
@@ -420,14 +341,9 @@ export class MemoryStore {
     /**
      * The single write path shared by save/update/import. Overwrites any rows +
      * blobs already under `id` (in either index), then persists the supplied
-     * text + attachments into the main index. Every attachment is stored as a
-     * blob; image/audio/video attachments are also embedded from their bytes
-     * into one row each. New media the store cannot embed is refused.
-     * `preserveMedia` (update-preserve and import) re-writes files that are
-     * already stored: it validates against the looser of the store and server
-     * limits, and keeps any file it cannot embed as an unsearchable blob. On an
-     * update with explicit attachments, inputs matching a `storedAttachments`
-     * entry by id and mimeType get the same treatment; the rest are new files.
+     * text + attachments into the main index. Attachments are blobs only. Media
+     * from an older export, an omitted attachment list, or an explicitly kept
+     * attachment (same id, MIME and bytes) survives without embedding it.
      * Throws if the resulting memory would be completely empty.
      *
      * Also returns the vectors it just computed so `save` can reuse them for
@@ -437,67 +353,51 @@ export class MemoryStore {
         id: string,
         content: string,
         explicitTitle: string | undefined,
-        attachmentsInput: MemoryAttachmentInput[],
+        attachmentsInput: MemoryAttachmentInput[] | undefined,
         createdAt: number,
         updatedAt: number,
         options: { preserveMedia?: boolean; storedAttachments?: StoredAttachment[] } = {},
     ): Promise<{ memory: Memory; vectors: EmbeddingVector[] }> {
         const text = content ?? '';
-        // An input re-sending a file this memory already stores (same id and
-        // mimeType) is held to the stored-file rules, so re-sending a legacy PDF
-        // alongside a newly added image does not fail the update.
-        const stored = new Set((options.storedAttachments ?? []).map((att) => `${att.id}\n${att.mimeType.toLowerCase()}`));
-        const preserved = attachmentsInput.map((att) => options.preserveMedia === true ||
-            (typeof att?.id === 'string' && typeof att.mimeType === 'string' &&
-                stored.has(`${att.id.trim()}\n${att.mimeType.toLowerCase()}`)));
-        const validated = attachmentsInput.length > 0
-            ? await validateAttachments(attachmentsInput, preserved.some(Boolean) ? this.preserveLimits : this.attachmentLimits)
+        // An omitted list on update keeps the original references. Large
+        // archives need no I/O (or base64 copies) just to edit memory text.
+        const unchangedFiles = attachmentsInput === undefined ? options.storedAttachments : undefined;
+        const priorFiles = new Map(options.storedAttachments?.map(att => [att.id, att]));
+        const retained = new Map<number, StoredAttachment>();
+        if (!options.preserveMedia) {
+            for (const [index, input] of (attachmentsInput ?? []).entries()) {
+                const kind = mimeToKind(input?.mimeType);
+                if (!kind || kind === 'file') continue;
+                const prior = typeof input.id === 'string' ? priorFiles.get(input.id.trim()) : undefined;
+                if (!prior || prior.mimeType.toLowerCase() !== input.mimeType.toLowerCase()) {
+                    throw new AttachmentValidationError('Local embedding is text-only. Only text/JSON file attachments can be added.');
+                }
+                retained.set(index, prior);
+                priorFiles.delete(prior.id); // a second copy is a new attachment
+            }
+        }
+        const validated = attachmentsInput?.length
+            ? await validateAttachments(attachmentsInput, options.preserveMedia || retained.size ? this.preserveLimits : this.attachmentLimits)
             : [];
-
-        const accepted = this.attachmentLimits.mimeTypes ?? SUPPORTED_MIME_TYPES;
-        validated.forEach((att, index) => {
-            if (preserved[index]) return;
-            if (!accepted.includes(att.mimeType.toLowerCase())) {
-                throw new AttachmentValidationError(
-                    `Unsupported attachment mimeType '${att.mimeType}'. Supported: ${accepted.join(', ')}.`,
-                );
+        for (const [index, prior] of retained) {
+            if (!(await this.blobStore.get(prior.blobRef)).equals(validated[index].bytes)) {
+                throw new AttachmentValidationError('Local embedding is text-only. A retained media attachment cannot be replaced with new bytes.');
             }
-            if (isEmbeddableAttachmentKind(att.kind) && !this.embedsAttachment(att)) {
-                throw new AttachmentValidationError(
-                    `${att.mimeType} attachments need a multimodal embedding model; ` +
-                    `the current ${this.embedding.getProvider()} model only embeds text.`,
-                );
-            }
-        });
-        const embeddable: ValidatedAttachment[] = validated.filter((att) => this.embedsAttachment(att));
+            if (attachmentsInput?.[index].caption === undefined) validated[index].caption = prior.caption;
+        }
 
         // Guard BEFORE any destructive work: an empty payload must never wipe an
         // existing memory on an update/import overwrite.
-        if (text.trim().length === 0 && validated.length === 0) {
+        if (text.trim().length === 0 && (unchangedFiles ?? validated).length === 0) {
             throw new Error('Cannot persist an empty memory (no content and no attachments)');
         }
 
-        const title = MemoryStore.resolveTitle(explicitTitle, text, validated);
+        const title = MemoryStore.resolveTitle(explicitTitle, text, unchangedFiles ?? validated);
 
         // Embed FIRST — the failure-prone step. Computing the vectors before
         // deleting the prior rows/blobs means a failed update/import leaves the
         // existing memory intact instead of destroying it.
-        let chunks = text.trim().length > 0 ? chunkMemory(text, this.chunkOptions) : [];
-        const mediaResults: (EmbeddingVector | undefined)[] = [];
-        for (const att of embeddable) {
-            mediaResults.push(preserved[validated.indexOf(att)]
-                ? (await this.embedStoredMedia([att]))[0]
-                : (await this.embedMedia([att], 'document'))[0]);
-        }
-        const vectorsByStoredIndex = new Map<number, EmbeddingVector>();
-        for (let i = 0; i < embeddable.length; i++) {
-            const vector = mediaResults[i];
-            if (vector) vectorsByStoredIndex.set(validated.indexOf(embeddable[i]), vector);
-        }
-        const mediaVectors = [...vectorsByStoredIndex.values()];
-        // A memory with no text and no embedded media still needs one row for
-        // get/list/delete grouping — index the title only, never a file body.
-        if (chunks.length === 0 && mediaVectors.length === 0) chunks = [title];
+        const chunks = text.trim().length > 0 ? chunkMemory(text, this.chunkOptions) : [title];
         const chunkVectors = await this.embedChunks(chunks);
         await this.ensureCollection();
 
@@ -508,7 +408,7 @@ export class MemoryStore {
             `relativePath == '${MemoryStore.escapeLiteral(id)}'`,
             ['id', 'vector', 'content', 'relativePath', 'startLine', 'endLine', 'fileExtension', 'metadata'],
         ) : [];
-        const previousMeta = previous.length ? this.rowToParentMeta(this.parseMetadata(previous[0].metadata)) : null;
+        const previousMeta = !unchangedFiles && previous.length ? this.rowToParentMeta(this.parseMetadata(previous[0].metadata)) : null;
         const previousBlobs = await Promise.all((previousMeta?.attachments ?? []).map(async att => ({
             id: att.id, bytes: await this.blobStore.get(att.blobRef),
         })));
@@ -516,15 +416,16 @@ export class MemoryStore {
         try {
             // Embedding succeeded — only now clear prior state.
             await this.deleteChunkRows(id);
-            await this.blobStore.deleteParent(id);
+            if (!unchangedFiles) await this.blobStore.deleteParent(id);
             // Preserve caller-supplied attachment ids (e.g. "transcript") for idempotent re-import.
             const usedIds = new Set<string>();
-            const stored: StoredAttachment[] = [];
+            const keptIds = new Set(Array.from(retained.values(), att => att.id));
+            const stored: StoredAttachment[] = unchangedFiles ?? [];
             for (let i = 0; i < validated.length; i++) {
                 const att = validated[i];
-                const requestedId = attachmentsInput[i]?.id?.trim();
+                const requestedId = attachmentsInput?.[i]?.id?.trim();
                 let attachmentId = requestedId && requestedId.length > 0 ? requestedId : String(i);
-                if (usedIds.has(attachmentId)) {
+                while (usedIds.has(attachmentId) || (keptIds.has(attachmentId) && !retained.has(i))) {
                     attachmentId = `${attachmentId}-${i}`;
                 }
                 usedIds.add(attachmentId);
@@ -540,10 +441,7 @@ export class MemoryStore {
             }
 
             const meta: ParentMeta = { title, fullContent: text, createdAt, updatedAt, attachments: stored };
-            await this.db.insertHybrid(this.collectionName, [
-                ...this.buildChunkRows(id, chunks, chunkVectors, meta),
-                ...this.buildAttachmentRows(id, stored, vectorsByStoredIndex, meta),
-            ]);
+            await this.db.insertHybrid(this.collectionName, this.buildChunkRows(id, chunks, chunkVectors, meta));
 
             return {
                 memory: {
@@ -554,12 +452,12 @@ export class MemoryStore {
                     createdAt,
                     updatedAt,
                 },
-                vectors: [...chunkVectors, ...mediaVectors],
+                vectors: chunkVectors,
             };
         } catch (error) {
             // Don't leave orphan blobs behind if blob writes or the insert failed.
             await this.deleteChunkRows(id).catch(() => undefined);
-            await this.blobStore.deleteParent(id).catch(() => undefined);
+            if (!unchangedFiles) await this.blobStore.deleteParent(id).catch(() => undefined);
             for (const blob of previousBlobs) await this.blobStore.put(id, blob.id, blob.bytes);
             for (const bank of this.banks) {
                 const documents = previous.filter(row => row.bank === bank).map(row => ({
@@ -574,9 +472,8 @@ export class MemoryStore {
     }
 
     /**
-     * Persist a new memory. Text is chunked + embedded; each image/audio/video
-     * attachment is embedded as its own row; every attachment's bytes are
-     * stored as a blob on disk. Returns the
+     * Persist a new memory. Text is chunked + embedded; text/JSON attachments
+     * are stored only as blobs. Returns the
      * created memory (including the resolved title + attachment metadata) plus
      * advisory `similar` candidates when save-time detection finds any.
      *
@@ -653,7 +550,7 @@ export class MemoryStore {
         // Candidate discovery: the ANN score itself is only used to shortlist
         // parent ids, never as the reported similarity (metric-agnostic — the
         // exact score always comes from the centroid-vs-centroid rescoring below).
-        const annHits = await this.db.search(collection, centroid, { topK: SIMILAR_ANN_CANDIDATES });
+        const annHits = await this.db.search(collection, centroid, { topK: SIMILAR_ANN_CANDIDATES, filterExpr: TEXT_ROWS });
         const candidateIds: string[] = [];
         const seen = new Set<string>();
         for (const hit of annHits) {
@@ -665,13 +562,13 @@ export class MemoryStore {
         }
         if (candidateIds.length === 0) return [];
 
-        // Exact scoring: rebuild each candidate's own centroid from ALL of its
-        // row vectors (reusing the row-reading/vector-coercion pattern from
+        // Exact scoring: rebuild each candidate's own centroid from its text
+        // vectors (reusing the row-reading/vector-coercion pattern from
         // `listParentsWithVectors`/`updateAttachmentCaptions`) and compare.
         // Candidates are independent reads, so run them concurrently
         // (≤ `SIMILAR_MAX_RESCORED` at once) to keep the save path fast.
         const scored = await Promise.all(candidateIds.map(async (parentId): Promise<SimilarMemoryRef | null> => {
-            const filter = `relativePath == '${MemoryStore.escapeLiteral(parentId)}'`;
+            const filter = `relativePath == '${MemoryStore.escapeLiteral(parentId)}' AND ${TEXT_ROWS}`;
             const rows = await this.db.query(
                 collection,
                 filter,
@@ -695,44 +592,20 @@ export class MemoryStore {
     }
 
     /**
-     * Retrieve memories by a natural-language query and/or example media
-     * (image / audio / video). Each query signal becomes its own ranked branch:
-     * text takes the hybrid (dense + BM25) path; each query attachment is
-     * embedded with the query prompt and runs a dense branch in the same shared
-     * space, so it matches text and media rows alike. More than one branch is
-     * fused with RRF (scale-free, like the hybrid text path), then resolved to
-     * full parent memories and deduped by parent id. Pure relevance ranking.
-     *
-     * `query` is optional when at least one query attachment is supplied.
-     * Query attachments need a multimodal embedding and may not be blob-only
-     * files. Throws while the legacy index still holds memories, because they
-     * cannot be searched and silently leaving them out would look like data loss.
+     * Retrieve whole parents by text. Filter obsolete same-index media rows
+     * before ranking, in both dense and BM25 branches. The attachment argument
+     * exists for parity with the remote backend; local recall never accepts it.
      */
     async recall(
         query?: string,
         limit = 10,
         queryAttachments?: MemoryAttachmentInput[],
     ): Promise<MemoryRecallResult[]> {
+        if (queryAttachments?.length) {
+            throw new AttachmentValidationError('Recall by attachment is not supported locally. Search with a text query.');
+        }
         const trimmed = (query ?? '').trim();
-        const attachmentsInput = queryAttachments ?? [];
-        if (trimmed.length === 0 && attachmentsInput.length === 0) return [];
-
-        // Validate query media before the empty-store shortcut, so a misuse
-        // fails clearly rather than silently returning [] on an empty store.
-        const validatedQuery = attachmentsInput.length > 0
-            ? await validateAttachments(attachmentsInput, this.attachmentLimits)
-            : [];
-        const file = validatedQuery.find((att) => !isEmbeddableAttachmentKind(att.kind));
-        if (file) {
-            throw new AttachmentValidationError(
-                `Recall by ${file.mimeType} is not supported: search with an image, audio or video file, or put the text in the query.`,
-            );
-        }
-        if (validatedQuery.length > 0 && !this.embedding.isMultimodal()) {
-            throw new AttachmentValidationError(
-                `Recall by media needs a multimodal embedding model; the current ${this.embedding.getProvider()} model only embeds text.`,
-            );
-        }
+        if (!trimmed) return [];
         await this.assertNoLegacyRows('search');
 
         if (!await this.db.hasCollection(this.collectionName) ||
@@ -741,42 +614,7 @@ export class MemoryStore {
         // Over-fetch chunks so that after dedupe-by-parent we still have enough
         // distinct memories to satisfy `limit`.
         const chunkLimit = Math.max(limit * 4, 20);
-        // Text only: keep the per-branch subScores that callers show beneath hits.
-        if (validatedQuery.length === 0) {
-            return this.resolveHitsToParents(await this.searchText(trimmed, chunkLimit), limit);
-        }
-
-        const rankedLists: HybridSearchResult[][] = [];
-        if (trimmed.length > 0) rankedLists.push(await this.searchText(trimmed, chunkLimit));
-        for (const vector of await this.embedMedia(validatedQuery, 'query')) {
-            const dense = await this.db.search(this.collectionName, vector.vector, { topK: chunkLimit });
-            rankedLists.push(dense.map((r) => ({ document: r.document, score: r.score })));
-        }
-        return this.resolveHitsToParents(MemoryStore.fuseByRrf(rankedLists), limit);
-    }
-
-    /**
-     * Reciprocal Rank Fusion across branch result lists. Each row's score is
-     * the sum of `1 / (k + rank)` over the lists that surfaced it (1-based
-     * rank), deduped at the row level. Scale-free, so a dense media branch and
-     * a fused text branch combine without score normalization.
-     */
-    private static fuseByRrf(lists: HybridSearchResult[][], k = RECALL_RRF_K): HybridSearchResult[] {
-        const byRow = new Map<string, HybridSearchResult>();
-        for (const list of lists) {
-            const seen = new Set<string>();
-            let rank = 0;
-            for (const hit of list) {
-                const rowId = hit.document.id;
-                if (!rowId || seen.has(rowId)) continue;
-                seen.add(rowId);
-                const contribution = 1 / (k + ++rank);
-                const existing = byRow.get(rowId);
-                if (existing) existing.score += contribution;
-                else byRow.set(rowId, { document: hit.document, score: contribution });
-            }
-        }
-        return Array.from(byRow.values()).sort((a, b) => b.score - a.score);
+        return this.resolveHitsToParents(await this.searchText(trimmed, chunkLimit), limit);
     }
 
     /** One text branch: hybrid (dense + BM25) when enabled, else dense-only. */
@@ -790,21 +628,35 @@ export class MemoryStore {
             return this.db.hybridSearch(this.collectionName, requests, {
                 rerank: { strategy: 'rrf', params: { k: RECALL_RRF_K } },
                 limit: chunkLimit,
+                filterExpr: TEXT_ROWS,
             });
         }
-        const dense = await this.db.search(this.collectionName, queryEmbedding.vector, { topK: chunkLimit });
+        const dense = await this.db.search(this.collectionName, queryEmbedding.vector, { topK: chunkLimit, filterExpr: TEXT_ROWS });
         return dense.map((r) => ({ document: r.document, score: r.score }));
     }
 
-    /** Number of parent memories still stored only in a legacy index. */
-    async countLegacyMemories(): Promise<number> {
+    /** Discover work using only parent IDs, never reading text, metadata, blobs or vectors. */
+    private async migrationParents() {
         const parents = new Set<string>();
-        for (const legacy of this.legacyCollectionNames) {
-            if (!await this.db.hasCollection(legacy)) continue;
-            const rows = await this.db.query(legacy, '', ['relativePath'], LIST_FETCH_LIMIT);
+        let requiresReembedding = false;
+        for (const bank of this.banks) {
+            if (!await this.db.hasCollection(bank)) continue;
+            const filter = bank === this.collectionName ? MEDIA_ROWS : '';
+            const rows = await this.db.query(bank, filter, ['relativePath']);
+            if (bank !== this.collectionName && rows.length) requiresReembedding = true;
             for (const row of rows) if (row.relativePath) parents.add(row.relativePath as string);
         }
-        return parents.size;
+        return { parents, requiresReembedding };
+    }
+
+    async migrationStatus() {
+        const { parents, requiresReembedding } = await this.migrationParents();
+        return { legacyMemories: parents.size, requiresReembedding };
+    }
+
+    /** Distinct parents with old-index rows or same-index media rows. */
+    async countLegacyMemories(): Promise<number> {
+        return (await this.migrationStatus()).legacyMemories;
     }
 
     private async assertNoLegacyRows(action: string): Promise<void> {
@@ -867,18 +719,15 @@ export class MemoryStore {
         }
 
         const content = input.content ?? existing.fullContent;
-        const preserveMedia = input.attachments === undefined;
-        const storedAttachments = existing.attachments;
-        const attachmentsInput = input.attachments ?? await this.attachmentsToInput(existing.attachments);
         const title = input.title ?? existing.title;
 
-        if ((content ?? '').trim().length === 0 && attachmentsInput.length === 0) {
+        if ((content ?? '').trim().length === 0 && (input.attachments ?? existing.attachments).length === 0) {
             throw new Error('Cannot update a memory to empty content (provide content or at least one attachment)');
         }
 
         const now = Date.now();
         const { memory } = await this.writeMemory(
-            id, content, title, attachmentsInput, existing.createdAt, now, { preserveMedia, storedAttachments });
+            id, content, title, input.attachments, existing.createdAt, now, { storedAttachments: existing.attachments });
         return memory;
     }
 
@@ -964,7 +813,7 @@ export class MemoryStore {
             for (const bank of this.banks) {
                 const bankRows = rebuilt.filter((_, index) => rows[index].bank === bank);
                 if (!bankRows.length) continue;
-                await this.db.delete(bank, bankRows.map(row => row.id));
+                await this.db.delete(bank, bankRows.map(row => row.id), filter);
                 await this.db.insertHybrid(bank, bankRows);
             }
         } catch (error) {
@@ -975,7 +824,7 @@ export class MemoryStore {
                     metadata: this.parseMetadata(row.metadata),
                 } as VectorDocument));
                 if (!original.length) continue;
-                await this.db.delete(bank, original.map(row => row.id));
+                await this.db.delete(bank, original.map(row => row.id), filter);
                 await this.db.insertHybrid(bank, original);
             }
             throw error;
@@ -1056,14 +905,14 @@ export class MemoryStore {
     }
 
     /**
-     * List every parent memory together with ALL of its stored row vectors.
+     * List parents with their stored text vectors (never obsolete media rows).
      * Reads straight from LanceDB — no embedding calls — so hygiene clustering
      * can reuse the vectors already computed.
      */
     async listParentsWithVectors(): Promise<ParentVectorData[]> {
         await this.assertNoLegacyRows('check memory hygiene');
         if (!await this.db.hasCollection(this.collectionName)) return [];
-        const rows = await this.db.query(this.collectionName, '', ['id', 'vector', 'relativePath', 'metadata'], LIST_FETCH_LIMIT);
+        const rows = await this.db.query(this.collectionName, TEXT_ROWS, ['id', 'vector', 'relativePath', 'metadata'], LIST_FETCH_LIMIT);
 
         const byParent = new Map<string, ParentVectorData>();
         for (const row of rows) {
@@ -1101,15 +950,11 @@ export class MemoryStore {
     }
 
     /**
-     * Move every memory out of the legacy indexes into the main index. Text
-     * chunks are re-embedded with the main embedding, and so is each stored
-     * image/audio/video blob the main embedding accepts (one row per file, as
-     * on save); a file the model cannot decode stays a readable, unsearchable
-     * blob. A parent with nothing else embedded gets a single title row. Parent
-     * metadata and blobs are kept byte-for-byte. The destination commits
-     * before the source rows are deleted and stable row ids make reruns
-     * idempotent, including after a failed source delete. Progress counts
-     * legacy parents.
+     * Retire media vectors in-place and move text out of older embedding spaces.
+     * Never rewrite an existing destination text row. A media-only parent needs
+     * just one new title vector. Blobs are neither read nor rewritten. The new
+     * rows commit before obsolete rows are removed, so reruns can skip both
+     * completed parents and already-embedded chunks of an interrupted parent.
      */
     async migrateLegacy(onProgress?: (completed: number, total: number) => void): Promise<void> {
         if (!this.db.withMemoryWriteLock) throw new Error('Migration requires cross-process write locking');
@@ -1119,97 +964,39 @@ export class MemoryStore {
     private async migrateLegacyUnlocked(onProgress?: (completed: number, total: number) => void): Promise<void> {
         if (!this.db.upsertHybrid) throw new Error('Migration requires atomic vector upsert support');
         let completed = 0;
-        let total = await this.countLegacyMemories();
-        onProgress?.(0, total);
-        for (const legacy of this.legacyCollectionNames) {
-            if (!await this.db.hasCollection(legacy)) continue;
-            // Rows are read in capped pages; a parent split across a page boundary
-            // is finished on the next pass because its main-index rows already exist.
-            for (;;) {
-                const rows = await this.db.query(legacy, '',
-                    ['id', 'content', 'relativePath', 'startLine', 'endLine', 'fileExtension', 'metadata'], LIST_FETCH_LIMIT);
-                if (rows.length === 0) break;
-                const parents = new Map<string, Record<string, any>[]>();
-                for (const row of rows) {
-                    const parentId = row.relativePath as string;
-                    if (!parentId) continue;
-                    const parent = parents.get(parentId) ?? [];
-                    parent.push(row);
-                    parents.set(parentId, parent);
-                }
-                if (parents.size === 0) break;
-                for (const [parentId, parentRows] of parents) {
-                    const unique = [...new Map(parentRows.map(row => [row.id as string, row])).values()];
-                    const textRows = unique.filter(row => !(row.id as string).startsWith(`${parentId}::att::`));
-                    const metadata = this.parseMetadata(unique[0].metadata);
-                    const inMain = await this.db.hasCollection(this.collectionName) && (await this.db.query(
-                        this.collectionName, `relativePath == '${MemoryStore.escapeLiteral(parentId)}'`, ['id'], 1)).length > 0;
-                    // A rerun after a page split finds the parent in the main
-                    // index already: its media rows went in with the first upsert.
-                    const mediaDocuments = inMain ? [] : await this.migrateMediaRows(parentId, metadata);
-                    const toEmbed = textRows.length > 0 || inMain || mediaDocuments.length > 0 ? textRows : [{
-                        id: MemoryStore.chunkRowId(parentId, 0),
-                        content: this.rowToParentMeta(metadata).title,
-                        relativePath: parentId,
-                        startLine: 0,
-                        endLine: 1,
-                        fileExtension: '',
-                        metadata,
-                    }];
-                    if (toEmbed.length > 0 || mediaDocuments.length > 0) {
-                        const vectors = await this.embedChunks(toEmbed.map(row => row.content as string));
-                        const documents: VectorDocument[] = [...mediaDocuments, ...toEmbed.map((row, index) => ({
-                            id: row.id as string,
-                            content: row.content as string,
-                            vector: vectors[index].vector,
-                            relativePath: parentId,
-                            startLine: Number(row.startLine),
-                            endLine: Number(row.endLine),
-                            fileExtension: typeof row.fileExtension === 'string' ? row.fileExtension : '',
-                            metadata: this.parseMetadata(row.metadata),
-                        }))];
-                        await this.ensureCollection();
-                        await this.db.upsertHybrid(this.collectionName, documents);
-                    }
-                    await this.db.delete(legacy, unique.map(row => row.id as string));
-                    completed += 1;
-                    total = Math.max(total, completed);
-                    onProgress?.(completed, total);
-                }
-            }
-        }
-    }
-
-    /** Main-index rows for a legacy parent's stored media, embedded from its blobs. */
-    private async migrateMediaRows(parentId: string, metadata: Record<string, any>): Promise<VectorDocument[]> {
-        const { title, attachments: stored } = this.rowToParentMeta(metadata);
-        const media: { index: number; mimeType: string; bytes: Buffer; caption?: string }[] = [];
-        for (let index = 0; index < stored.length; index++) {
-            const att = stored[index];
-            if (!this.embedsAttachment(att)) continue;
-            try {
-                media.push({ index, mimeType: att.mimeType, bytes: await this.blobStore.get(att.blobRef), caption: att.caption });
-            } catch {
-                // Blob missing on disk: nothing to embed; the metadata is kept as-is.
-            }
-        }
-        const vectors = await this.embedStoredMedia(media);
-        const documents: VectorDocument[] = [];
-        media.forEach((att, i) => {
-            const vector = vectors[i];
-            if (!vector) return;
-            documents.push({
-                id: MemoryStore.attachmentRowId(parentId, att.index),
-                vector: vector.vector,
-                content: att.caption ?? title,
-                relativePath: parentId,
-                startLine: att.index,
-                endLine: stored.length,
-                fileExtension: '',
-                metadata,
+        const { parents } = await this.migrationParents();
+        onProgress?.(0, parents.size);
+        for (const parentId of parents) {
+            const filter = `relativePath == '${MemoryStore.escapeLiteral(parentId)}'`;
+            // Read only this parent's chunks, not the repeated full parent metadata or any vectors.
+            const rows = await this.queryBanks(filter, ['id', 'content', 'startLine', 'endLine', 'fileExtension']);
+            const isMedia = (row: Record<string, any>) => (row.id as string).startsWith(`${parentId}::att::`);
+            const textIds = new Set(rows.filter(row => row.bank === this.collectionName && !isMedia(row)).map(row => row.id));
+            const missing = rows.filter(row => {
+                if (row.bank === this.collectionName || isMedia(row) || textIds.has(row.id)) return false;
+                textIds.add(row.id);
+                return true;
             });
-        });
-        return documents;
+            if (missing.length || !textIds.size) {
+                const [source] = await this.db.query(rows[0].bank, filter, ['metadata'], 1);
+                const metadata = this.parseMetadata(source.metadata);
+                if (!textIds.size) missing.push({
+                    id: MemoryStore.chunkRowId(parentId, 0), content: metadata.title,
+                    startLine: 0, endLine: 1, fileExtension: '',
+                });
+                const vectors = await this.embedChunks(missing.map(row => row.content));
+                await this.ensureCollection();
+                await this.db.upsertHybrid(this.collectionName, missing.map((row, i) => ({
+                    id: row.id, content: row.content, relativePath: parentId, vector: vectors[i].vector,
+                    startLine: row.startLine, endLine: row.endLine, fileExtension: row.fileExtension, metadata,
+                })));
+            }
+            for (const bank of this.banks) {
+                const obsolete = rows.filter(row => row.bank === bank && (bank !== this.collectionName || isMedia(row)));
+                if (obsolete.length) await this.db.delete(bank, obsolete.map(row => row.id), filter);
+            }
+            onProgress?.(++completed, parents.size);
+        }
     }
 
     /** Export all memories as portable records (sorted by updatedAt desc). */
@@ -1235,9 +1022,8 @@ export class MemoryStore {
     /**
      * Import memories from portable records. Upsert by id (default merge
      * policy, §7.5): an existing id is replaced; a new id is inserted.
-     * Re-embeds content and image/audio/video attachments via the configured
-     * embedding. Attachments the store no longer embeds (e.g. PDFs exported by
-     * earlier Gemini releases) are kept as blobs, unsearchable.
+     * Re-embeds only content (or the title for attachment-only memories).
+     * Earlier releases' attachments stay readable as non-indexed blobs.
      * Per-record fault-tolerant: a record that throws is collected into
      * `errors` and the loop continues, so one bad record can't abort a large
      * restore midway.
@@ -1280,25 +1066,6 @@ export class MemoryStore {
         return { imported, failed: errors.length, errors };
     }
 
-    /** Read stored attachments back into base64 inputs (for update preserve). */
-    private async attachmentsToInput(stored: StoredAttachment[]): Promise<MemoryAttachmentInput[]> {
-        const out: MemoryAttachmentInput[] = [];
-        for (const att of stored) {
-            try {
-                const bytes = await this.blobStore.get(att.blobRef);
-                out.push({
-                    id: att.id,
-                    mimeType: att.mimeType,
-                    data: bytes.toString('base64'),
-                    ...(att.caption && { caption: att.caption }),
-                });
-            } catch {
-                // Blob missing on disk — drop it rather than fail the whole update.
-            }
-        }
-        return out;
-    }
-
     /** Read stored attachments back into portable export records (base64). */
     private async exportAttachments(stored: StoredAttachment[]): Promise<MemoryExportAttachment[]> {
         const out: MemoryExportAttachment[] = [];
@@ -1323,7 +1090,7 @@ export class MemoryStore {
         const rows = await this.queryBanks(filter, ['id']);
         for (const bank of this.banks) {
             const ids = rows.filter(row => row.bank === bank).map(row => row.id as string);
-            if (ids.length) await this.db.delete(bank, ids);
+            if (ids.length) await this.db.delete(bank, ids, filter);
         }
     }
 

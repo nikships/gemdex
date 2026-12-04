@@ -1,5 +1,5 @@
 import * as http from 'http';
-import { LOCAL_SUPPORTED_MIME_TYPES, SUPPORTED_MIME_TYPES } from '../memory/attachment-validator';
+import { STORED_ATTACHMENT_MIME_TYPES } from '../memory/attachment-validator';
 import type { MemoryBackend } from '../memory/backend';
 
 /**
@@ -59,7 +59,8 @@ export const ATTACHMENT_BODY_LIMIT = 100 * 1024 * 1024; // 100 MiB for create/up
 export const LOCAL_ATTACHMENT_BODY_LIMIT = 256 * 1024 * 1024;
 const METHOD_ALLOW_HEADER = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
 const HEADER_ALLOW_HEADER = 'Content-Type, X-Gemdex-Token';
-const SAFE_INLINE_ATTACHMENT_MIME_TYPES = new Set([...SUPPORTED_MIME_TYPES, ...LOCAL_SUPPORTED_MIME_TYPES]);
+// Reads must preserve the MIME of archived local files that new writes refuse.
+const SAFE_INLINE_ATTACHMENT_MIME_TYPES = new Set(STORED_ATTACHMENT_MIME_TYPES);
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -174,6 +175,8 @@ export interface MemoryApiHandlerOptions {
     corsHeaders?: Record<string, string>;
     /** Body ceiling for attachment-bearing routes. Defaults to {@link ATTACHMENT_BODY_LIMIT}. */
     attachmentBodyLimit?: number;
+    /** The local sidecar accepts a text query only; BYOI also accepts example media. */
+    textOnlyRecall?: boolean;
 }
 
 /**
@@ -268,12 +271,9 @@ export async function handleMemoryApiRequest(
             return true;
         }
 
-        // POST /recall — relevance search by text and/or inline media.
-        // Powers the app's semantic free-text search (query) as well as
-        // recall-by-example (an attachment lifted from an existing memory);
-        // at least one of query or attachments is required.
+        // POST /recall — text search locally, text and/or example media on BYOI.
         if (method === 'POST' && pathname === '/recall') {
-            const body = await readBody(req, attachmentBodyLimit);
+            const body = await readBody(req, options.textOnlyRecall ? DEFAULT_BODY_LIMIT : attachmentBodyLimit);
             if (!isJsonObject(body)) {
                 sendJson(res, 400, { error: 'Request body must be a JSON object' }, corsHeaders);
                 return true;
@@ -283,11 +283,15 @@ export async function handleMemoryApiRequest(
                 sendJson(res, 400, { error: queryError }, corsHeaders);
                 return true;
             }
+            const query = typeof body.query === 'string' ? body.query : '';
+            if (options.textOnlyRecall && (body.attachments !== undefined || !query.trim())) {
+                sendJson(res, 400, { error: "Local recall requires a non-blank text 'query' and does not accept attachments." }, corsHeaders);
+                return true;
+            }
             if (body?.attachments !== undefined && !Array.isArray(body.attachments)) {
                 sendJson(res, 400, { error: "'attachments' must be an array" }, corsHeaders);
                 return true;
             }
-            const query = typeof body?.query === 'string' ? body.query : '';
             const attachments = Array.isArray(body?.attachments) ? body.attachments : undefined;
             if (
                 body.limit !== undefined &&

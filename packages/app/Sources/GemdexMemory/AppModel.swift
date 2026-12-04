@@ -48,7 +48,15 @@ final class AppModel: ObservableObject {
     @Published var statusIsError: Bool = false
 
     @Published var memories: [MemorySummary] = []
-    @Published var filterText: String = ""
+    @Published var filterText: String = "" {
+        didSet {
+            guard filterText != oldValue else { return }
+            // Editing the query switches back to title filtering, even if a
+            // recall for the previous query is still in flight.
+            searchGeneration += 1
+            searchState = .idle
+        }
+    }
     @Published var selectedID: String?
 
     @Published private(set) var config: ConfigSummary?
@@ -68,9 +76,6 @@ final class AppModel: ObservableObject {
 
     /// Semantic free-text search state (`.idle` = local title filter).
     @Published var searchState: SearchState = .idle
-    /// Media file used as the query for search-by-example (with `filterText`
-    /// as optional extra text). nil = text-only search.
-    @Published private(set) var searchFile: SearchFile?
     /// Bumped per search so a slow earlier request can't overwrite newer results.
     private var searchGeneration = 0
 
@@ -204,7 +209,7 @@ final class AppModel: ObservableObject {
         config = cfg
         let wasRunning = embeddingStatus?.isRunning == true || activities[.embedding]?.isActive == true
         if !embeddingRequestPending && (cfg.embedding.isRunning || !wasRunning) {
-            embeddingStatus = cfg.embedding
+            updateEmbeddingStatus(cfg.embedding, fromConfig: true)
             if cfg.embedding.isRunning {
                 trackRunningEmbedding(cfg.embedding)
             }
@@ -308,15 +313,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - Search
 
-    /// Run semantic recall for the current `filterText` and/or `searchFile`.
-    /// With neither, resets to the local-filter idle state; otherwise the
-    /// sidecar embeds the query (text and/or media) and returns the
-    /// parent-document hybrid ranking.
+    /// Return submits a text query; typing alone filters the loaded titles.
     func runSearch() async {
         guard let api else { return }
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let file = searchFile
-        guard !query.isEmpty || file != nil else {
+        guard !query.isEmpty else {
             searchState = .idle
             return
         }
@@ -324,15 +325,7 @@ final class AppModel: ObservableObject {
         let generation = searchGeneration
         searchState = .searching
         do {
-            var uploads: [AttachmentUpload] = []
-            if let file {
-                let url = file.url
-                let encoded = try await Task.detached(priority: .userInitiated) {
-                    try Data(contentsOf: url, options: .mappedIfSafe).base64EncodedString()
-                }.value
-                uploads = [AttachmentUpload(id: nil, mimeType: file.mediaType.mimeType, data: encoded, caption: nil)]
-            }
-            let results = try await api.recall(query: query.isEmpty ? nil : query, attachments: uploads)
+            let results = try await api.recallByText(query: query)
             guard generation == searchGeneration else { return }
             searchState = .results(results)
         } catch let err as APIError {
@@ -348,36 +341,6 @@ final class AppModel: ObservableObject {
             searchState = .failed(error.localizedDescription)
             setStatus("Search failed: \(error.localizedDescription)", isError: true)
         }
-    }
-
-    /// Use `url` (an image, audio or video file) as the search query and run it.
-    func searchByFile(_ url: URL) async {
-        if let reason = MediaTypes.rejection(for: url, mediaOnly: true) {
-            searchGeneration += 1
-            searchState = .failed(reason)
-            setStatus("Search failed: \(reason)", isError: true)
-            return
-        }
-        guard let mediaType = MediaTypes.lookup(url: url) else { return }
-        searchFile = SearchFile(url: url, mediaType: mediaType)
-        await runSearch()
-    }
-
-    /// Drop the file query; re-runs the text query if there is one.
-    func clearSearchFile() {
-        searchFile = nil
-        searchGeneration += 1
-        searchState = .idle
-        if !filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            Task { await runSearch() }
-        }
-    }
-
-    func clearSearch() {
-        filterText = ""
-        searchFile = nil
-        searchGeneration += 1
-        searchState = .idle
     }
 
     // MARK: - Export / import
@@ -1112,6 +1075,18 @@ final class AppModel: ObservableObject {
         embeddingRequestPending || embeddingStatus?.isRunning == true || activities[.embedding]?.isActive == true
     }
 
+    private func updateEmbeddingStatus(_ snapshot: EmbeddingStatus, fromConfig: Bool = false) {
+        var state = snapshot
+        // Config probes and migration progress can omit both index facts. A
+        // fresh count is authoritative, even from a sidecar without the flag.
+        if (fromConfig || state.status == "migrating"), state.installed, state.legacyMemories == nil,
+           let previous = embeddingStatus, previous.installed, previous.model == state.model {
+            state.legacyMemories = previous.legacyMemories
+            state.requiresReembedding = state.requiresReembedding ?? previous.requiresReembedding
+        }
+        embeddingStatus = state
+    }
+
     private func trackRunningEmbedding(_ state: EmbeddingStatus) {
         upsertActivity(.running(
             kind: .embedding,
@@ -1134,7 +1109,7 @@ final class AppModel: ObservableObject {
             let wasRunning = previous?.isRunning == true || activities[.embedding]?.isActive == true
             let wasMigrating = previous?.status == "migrating"
             let latest = try await api.embeddingStatus()
-            embeddingStatus = latest
+            updateEmbeddingStatus(latest)
             embeddingError = nil
             if latest.isRunning {
                 trackRunningEmbedding(latest)
@@ -1173,7 +1148,7 @@ final class AppModel: ObservableObject {
             case .install: latest = try await api.installEmbedding()
             case .migrate: latest = try await api.migrateEmbedding()
             }
-            embeddingStatus = latest
+            updateEmbeddingStatus(latest)
             if latest.isRunning {
                 trackRunningEmbedding(latest)
             } else {
@@ -1192,7 +1167,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Memories still in an older (BGE-M3 or Gemini) index (0 when none or unknown).
+    /// Distinct memories with old-model or media index entries (0 when none or unknown).
     var legacyMemoryCount: Int {
         guard let state = embeddingStatus, state.installed else { return 0 }
         return state.legacyMemories ?? 0

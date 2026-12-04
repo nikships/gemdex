@@ -7,8 +7,10 @@ export interface LocalModelStatus {
     installed: boolean;
     model: string;
     status: 'not-installed' | 'installed' | 'installing' | 'migrating' | 'error';
-    /** Memories still in an older (BGE-M3 or Gemini) index; present once the model is installed. */
+    /** Distinct parents with old-index rows or same-index media vectors; present once installed. */
     legacyMemories?: number;
+    /** True only if incompatible old indexes block text search and duplicate scans. */
+    requiresReembedding?: boolean;
     message?: string;
     completed?: number;
     total?: number;
@@ -27,12 +29,8 @@ export function localModelStatus(store = new ClientConfigStore()): LocalModelSta
 export async function localModelStatusWithLegacy(store = new ClientConfigStore()): Promise<LocalModelStatus> {
     const status = localModelStatus(store);
     if (!status.installed) return status;
-    try {
-        const backend = createMemoryBackend(localConfig(store), store.rootDir);
-        return { ...status, legacyMemories: await backend.countLegacyMemories() };
-    } catch {
-        return status;
-    }
+    const backend = createMemoryBackend(localConfig(store), store.rootDir);
+    return { ...status, ...await backend.getStore().migrationStatus() };
 }
 
 function localConfig(store: ClientConfigStore) {

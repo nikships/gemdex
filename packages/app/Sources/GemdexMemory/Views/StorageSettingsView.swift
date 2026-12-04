@@ -46,7 +46,7 @@ struct StorageSettingsView: View {
                 Label("Settings", systemImage: "gearshape")
                     .font(.title3.bold())
                     .labelStyle(.titleAndIcon)
-                Text("Memories live in ~/.gemdex on this Mac and are embedded locally. Ingestion and cleanup use the AI provider you choose below.")
+                Text("Memories live in ~/.gemdex on this Mac. Ingestion and cleanup use the AI provider you choose below.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
@@ -72,8 +72,8 @@ struct StorageSettingsView: View {
 
     private var embeddingSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Local embedding model").font(.headline)
-            Text("EmbeddingGemma 2 on MLX embeds memory text on this Mac (Apple Silicon only). Memories saved with an earlier embedding model (BGE-M3 or Gemini) need a one-time, confirmed migration before they appear in search.")
+            Text("Local text search").font(.headline)
+            Text("EmbeddingGemma 2 indexes memory text on Apple Silicon. The text-only runtime reuses your existing Gemma text vectors. Attached files stay available to open and export; their contents aren’t indexed.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             EmbeddingModelPanel(allowsMigration: true)
