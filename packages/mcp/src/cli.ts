@@ -58,8 +58,9 @@ Usage:
 install downloads the managed Python/MLX runtime and the pinned EmbeddingGemma 2
 model (Apple Silicon only, ~1.45 GB). It is the only step that downloads anything.
 
-migrate re-embeds memories saved by earlier BGE-M3 or Gemini-based releases into
-the current model. Their text, titles, timestamps and attachment files are kept.
+migrate restores missing image, audio and video search entries from saved files
+and migrates older BGE-M3 or Gemini indexes. It does not restore an old snapshot.
+Memories created or edited in v1.0.53 and their attachments stay in the library.
 
 backfill-transcripts re-imports digest memories that only have a path footer,
 attaching the full transcript blob. Missing files are skipped with a message.
@@ -227,14 +228,14 @@ export async function runCli(args: string[], dependencies: CliDependencies = {})
         if (command === 'install') {
             if (args.length !== 1) throw new Error('Usage: npx gemdex-mcp install');
             await installLocalModel(store, (message) => io.stderr(`${message}\n`));
-            io.stdout('Local model installed. Run npx gemdex-mcp migrate if you have memories from an earlier Gemdex release.\n');
+            io.stdout('Local model ready. Run npx gemdex-mcp status to check whether your library needs index repair.\n');
             return 0;
         }
 
         if (command === 'migrate') {
             if (args.length !== 1) throw new Error('Usage: npx gemdex-mcp migrate');
             await migrateLegacyMemories(store, (completed, total) => io.stderr(`Migrating memories: ${completed}/${total}\n`));
-            io.stdout('Migration complete. Every memory is now searchable with the local model.\n');
+            io.stdout('Migration complete. Memories and attachment files were kept.\n');
             return 0;
         }
 
@@ -243,7 +244,8 @@ export async function runCli(args: string[], dependencies: CliDependencies = {})
             io.stdout(`Store: ${store.getEnv('LANCEDB_PATH') ?? '~/.gemdex/lance'}\n`);
             io.stdout(`Local model: ${model.status} (${model.model})\n`);
             if ((model.legacyMemories ?? 0) > 0) {
-                io.stdout(`Legacy memories awaiting migration: ${model.legacyMemories} — run npx gemdex-mcp migrate\n`);
+                io.stdout(`Memories awaiting index migration: ${model.legacyMemories} — run npx gemdex-mcp migrate\n`);
+                if (model.requiresReembedding === false) io.stdout('Text search works; missing media search entries will be rebuilt from your saved attachments.\n');
             }
             const service = openRouterService(store, dependencies);
             if (service.provider() === 'openrouter') {

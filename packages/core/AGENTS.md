@@ -33,7 +33,11 @@
   Writes go into the main index. `migrateLegacy` embeds text and each stored
   image/audio/video blob (a title row only when nothing else embeds), commits
   destination rows before deleting source rows, and preserves metadata/blobs.
-  Stable ids make migration rerunnable.
+  `migrationStatus()` also counts current parents whose saved media lost search
+  entries in v1.0.53. Repair only the missing rows from the original bytes;
+  do not block text search or hygiene for this case. Leave unreadable media
+  pending. Scope upserts and deletes by both parent and row ID: portable parent
+  IDs can contain the row separators.
 - Migration requires cross-process write locking and atomic vector upsert.
   LanceDB mutations lock before snapshots. Tables and blobs have no shared
   crash-atomic transaction; rollback attempts are not a transaction guarantee.

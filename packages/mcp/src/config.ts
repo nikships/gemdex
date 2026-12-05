@@ -40,8 +40,8 @@ Usage:
   npx gemdex-mcp install           Install the managed EmbeddingGemma 2 MLX runtime
                                    and model (Apple Silicon only; explicit ~1.45 GB
                                    download).
-  npx gemdex-mcp migrate           Re-embed memories saved by earlier BGE-M3 or
-                                   Gemini-based releases into the current model.
+  npx gemdex-mcp migrate           Restore missing media search entries and migrate
+                                   older BGE-M3 or Gemini indexes. Keeps files.
   npx gemdex-mcp status            Show local model, Claude Code and store status.
   npx gemdex-mcp@latest            Start the MCP server (stdio) exposing save_memory,
                                    recall, get_memory, update_memory, report_outcome,

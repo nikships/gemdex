@@ -816,6 +816,7 @@ describe('MemoryStore (multimodal media)', () => {
     let blobDir: string;
     let db: LanceDBVectorDatabase;
     let embedding: FakeMultimodalEmbedding;
+    let blobs: FileBlobStore;
     let store: MemoryStore;
 
     beforeEach(async () => {
@@ -823,7 +824,8 @@ describe('MemoryStore (multimodal media)', () => {
         blobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gemdex-media-blob-'));
         db = new LanceDBVectorDatabase({ uri: dbDir });
         embedding = new FakeMultimodalEmbedding();
-        store = new MemoryStore({ embedding, vectorDatabase: db, blobStore: new FileBlobStore(blobDir) });
+        blobs = new FileBlobStore(blobDir);
+        store = new MemoryStore({ embedding, vectorDatabase: db, blobStore: blobs });
     });
 
     afterEach(async () => {
@@ -855,6 +857,77 @@ describe('MemoryStore (multimodal media)', () => {
         expect(rows.find((r) => r.id === `${mem.id}::att::1`)!.content).toBe('support call');
         expect(embedding.mediaCalls.map((c) => c.mimeType)).toEqual(['audio/wav', 'video/mp4']);
         expect((await store.recall('reset password', 5))[0].id).toBe(mem.id);
+    });
+
+    it('repairs archived and partial parents from only the missing blobs, leaving complete rows and portable IDs intact', async () => {
+        const archived = "relativePath's==photo";
+        const sibling = `${archived}::att`; // its text row collides with the archived image's row ID
+        const image = { ...png('lunar craters'), id: 'diagram', caption: 'Survey map' };
+        const audio = { mimeType: 'audio/wav', data: b64('mission audio'), id: 'recording', caption: 'Flight log' };
+        const video = { mimeType: 'video/mp4', data: b64('moon landing'), id: 'clip' };
+        const textWriter = new MemoryStore({ embedding: new FakeEmbedding(), vectorDatabase: db, blobStore: blobs });
+        expect(await textWriter.importRecords([
+            { id: archived, title: 'Archive', content: '', createdAt: 12, updatedAt: 34, attachments: [image] },
+            { id: sibling, title: 'Other parent', content: 'Keep this text', createdAt: 56, updatedAt: 78 },
+        ])).toEqual({ imported: 2, failed: 0, errors: [] });
+        const mixed = await store.save({ title: 'Field notes', content: 'Full parent body',
+            attachments: [image, textFile('transcript'), audio, video] });
+        await db.delete(LOCAL_TEXT_COLLECTION, [`${mixed.id}::att::2`, `${mixed.id}::att::3`]);
+        await store.save({ title: 'Already complete', attachments: [png('healthy image')] });
+
+        const before = await readRows(db, LOCAL_TEXT_COLLECTION);
+        const exported = await store.exportAll();
+        const put = jest.spyOn(blobs, 'put');
+        const remove = jest.spyOn(blobs, 'deleteParent');
+        const read = jest.spyOn(blobs, 'get');
+        const embed = jest.spyOn(embedding, 'embedContentBatch');
+        expect(await store.migrationStatus()).toEqual({ legacyMemories: 2, requiresReembedding: false });
+        expect(read).not.toHaveBeenCalled();
+        expect(embed).not.toHaveBeenCalled();
+        expect((await store.recall('Full parent body'))[0].id).toBe(mixed.id);
+
+        const progress = jest.fn();
+        await store.migrateLegacy(progress);
+        expect(progress.mock.calls).toEqual([[0, 2], [1, 2], [2, 2]]);
+        expect(await store.migrationStatus()).toEqual({ legacyMemories: 0, requiresReembedding: false });
+        await store.migrateLegacy(progress);
+        expect(progress.mock.lastCall).toEqual([0, 0]);
+        expect(put).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+        expect(read).toHaveBeenCalledTimes(3);
+        const inputs = embed.mock.calls.flatMap(([batch]) => batch);
+        expect(inputs).toHaveLength(3);
+        expect(inputs).toEqual(expect.arrayContaining([image, audio, video].map(({ data, mimeType }) => ({ inlineData: { data, mimeType } }))));
+
+        const after = await readRows(db, LOCAL_TEXT_COLLECTION);
+        expect(after).toHaveLength(before.length + 3);
+        expect(after).toEqual(expect.arrayContaining([...before,
+            expect.objectContaining({ relativePath: archived, id: `${archived}::att::0`, content: 'Survey map' }),
+            expect.objectContaining({ relativePath: mixed.id, id: `${mixed.id}::att::2`, content: 'Flight log' }),
+            expect.objectContaining({ relativePath: mixed.id, id: `${mixed.id}::att::3`, content: 'Field notes' }),
+        ]));
+        expect(await store.exportAll()).toEqual(exported);
+        expect((await store.recall(undefined, 5, [audio]))[0]).toMatchObject({ id: mixed.id, content: 'Full parent body' });
+        await store.updateAttachmentCaptions(archived, [{ id: 'diagram', caption: 'New caption' }]);
+        await store.delete(archived);
+        expect((await store.get(sibling))?.content).toBe('Keep this text');
+    });
+
+    it('does not read a full transcript body for each of its chunks during status discovery', async () => {
+        const mem = await store.save({ content: 'Research notes from the archive\n'.repeat(1000),
+            attachments: [textFile('untouched transcript')] });
+        expect((await db.query(LOCAL_TEXT_COLLECTION, '', ['id'])).length).toBeGreaterThan(10);
+        const query = db.query.bind(db);
+        let bodiesRead = 0;
+        jest.spyOn(db, 'query').mockImplementation(async (collection, filter, fields, limit) => {
+            expect(fields).not.toContain('vector');
+            expect(fields).not.toContain('content');
+            const rows = await query(collection, filter, fields, limit);
+            bodiesRead += rows.filter(row => row.relativePath === mem.id && row.metadata).length;
+            return rows;
+        });
+        expect(await store.migrationStatus()).toEqual({ legacyMemories: 0, requiresReembedding: false });
+        expect(bodiesRead).toBeLessThanOrEqual(1);
     });
 
     it('recalls by example media, alone or fused with a text query', async () => {
@@ -1386,16 +1459,71 @@ describe('MemoryStore (legacy collection + migrateLegacy)', () => {
         expect((await mediaStore.readAttachment(MIXED_ID, '0'))!.data.equals(PDF_BYTES)).toBe(true);
     });
 
-    it('finishes parents split across capped read pages', async () => {
-        const legacyRowCount = (await readRows(db, LEGACY_GEMINI_COLLECTION)).length;
-        expect(legacyRowCount).toBeGreaterThan(3);
-        const exportedBefore = await store.exportAll();
-        const query = db.query.bind(db);
-        // Shrink only the migration's page read so every parent spans pages.
-        jest.spyOn(db, 'query').mockImplementation((collection, filter, fields, limit) =>
-            query(collection, filter, fields,
-                collection === LEGACY_GEMINI_COLLECTION && filter === '' && fields.includes('content') ? 1 : limit));
+    it('keeps unreadable media pending across old and current indexes, and resumes only missing rows', async () => {
+        const oldWriter = new MemoryStore({ embedding: new FakeEmbedding(LEGACY_DIM), vectorDatabase: db,
+            collectionName: LEGACY_GEMINI_COLLECTION, blobStore: blobs });
+        // Deleting the source rows of this parent must not remove the other
+        // parent's still-needed media row with the exact same portable row id.
+        const sibling = `${MEDIA_ID}::att`;
+        expect((await oldWriter.importRecords([{ id: sibling, title: 'Control', content: 'Independent text',
+            createdAt: 7, updatedAt: 8 }])).imported).toBe(1);
+        const archived = 'main-archive';
+        const image = { id: 'map', mimeType: 'image/webp', data: b64('map data') };
+        const audio = { id: 'clip', mimeType: 'audio/mp3', data: b64('archived clip') };
+        expect((await store.importRecords([{ id: archived, title: 'Archived media', content: 'Survey',
+            attachments: [image, audio], createdAt: 100, updatedAt: 200 }])).imported).toBe(1);
+        const model = new FakeMultimodalEmbedding();
+        const repair = new MemoryStore({ embedding: model, vectorDatabase: db,
+            legacyCollectionNames: [LEGACY_GEMINI_COLLECTION], blobStore: blobs });
+        expect(await repair.migrationStatus()).toEqual({ legacyMemories: 5, requiresReembedding: true });
+        const oldRows = (await readRows(db, LEGACY_GEMINI_COLLECTION)).filter(row => row.relativePath === MEDIA_ID);
+        const parentBefore = await repair.get(archived);
+        const before = await repair.exportAll();
+        await fs.unlink(path.join(blobs.getRoot(), MEDIA_ID, 'diagram'));
+        await blobs.put(archived, 'map', Buffer.from('x')); // truncated; not a successful embedding
+        // A text edit must not accept the damaged bytes as a new, shorter original.
+        await expect(repair.update(archived, { content: 'Edited during recovery' })).rejects.toThrow(/incomplete attachment map/i);
+        expect(await repair.get(archived)).toEqual(parentBefore);
 
+        const progress = jest.fn();
+        await expect(repair.migrateLegacy(progress)).rejects.toThrow(/could not restore 2 media attachments?/i);
+        expect(progress.mock.calls).toEqual([[0, 5], [1, 5], [2, 5], [3, 5]]);
+        expect(await repair.migrationStatus()).toEqual({ legacyMemories: 2, requiresReembedding: true });
+        expect(await readRows(db, LEGACY_GEMINI_COLLECTION)).toEqual(oldRows);
+        expect(await repair.get(archived)).toEqual(parentBefore);
+        expect((await repair.readAttachment(archived, 'map'))?.data.toString()).toBe('x');
+        expect((await repair.get(sibling))?.content).toBe('Independent text');
+        expect((await readRows(db, LOCAL_TEXT_COLLECTION)).filter(row => row.relativePath === archived)
+            .map(row => row.id).sort()).toEqual([`${archived}::0`, `${archived}::att::1`]);
+
+        // File I/O can succeed while the decoder still refuses the bytes. Do
+        // not call this a successful migration or block recall in the main space.
+        await blobs.put(MEDIA_ID, 'diagram', IMAGE_BYTES);
+        await blobs.put(archived, 'map', Buffer.from(image.data, 'base64'));
+        model.failMime = image.mimeType;
+        await expect(repair.migrateLegacy()).rejects.toThrow(/main-archive attachment map: cannot decode media/);
+        expect(await repair.migrationStatus()).toEqual({ legacyMemories: 1, requiresReembedding: false });
+        expect((await repair.recall('Independent text')).map(hit => hit.id)).toContain(sibling);
+        model.failMime = undefined;
+        const embed = jest.spyOn(model, 'embedContentBatch');
+        await repair.migrateLegacy();
+        expect(embed.mock.calls).toEqual([[[{ inlineData: { mimeType: image.mimeType, data: image.data } }]]]);
+        expect(await repair.migrationStatus()).toEqual({ legacyMemories: 0, requiresReembedding: false });
+        expect(await repair.exportAll()).toEqual(before);
+    });
+
+    it('finishes a partially migrated parent without touching its existing text vector', async () => {
+        const chunks = (await readRows(db, LEGACY_GEMINI_COLLECTION)).filter(row => row.relativePath === textId);
+        expect(chunks.length).toBeGreaterThan(1);
+        const [first] = chunks;
+        await db.createHybridCollection(LOCAL_TEXT_COLLECTION, DIM);
+        await db.insertHybrid(LOCAL_TEXT_COLLECTION, [{
+            id: first.id, content: first.content, relativePath: textId, startLine: first.startLine,
+            endLine: first.endLine, fileExtension: first.fileExtension, metadata: JSON.parse(first.metadata),
+            vector: (await embedding.embed(first.content)).vector,
+        }]);
+        const upsert = jest.spyOn(db, 'upsertHybrid');
+        const exportedBefore = await store.exportAll();
         const progress = jest.fn();
         await store.migrateLegacy(progress);
 
@@ -1407,7 +1535,8 @@ describe('MemoryStore (legacy collection + migrateLegacy)', () => {
         expect(new Set(main.map((r) => r.id)).size).toBe(main.length);
         expect(main.some((r) => (r.id as string).includes('::att::'))).toBe(false);
         expect(main.filter((r) => r.relativePath === MEDIA_ID)).toHaveLength(1);
-        expect(main.filter((r) => r.relativePath === textId).length).toBeGreaterThan(1);
+        expect(main.filter((r) => r.relativePath === textId)).toHaveLength(chunks.length);
+        expect(upsert.mock.calls.flatMap(([, docs]) => docs.map(doc => doc.id))).not.toContain(first.id);
         expect(await store.exportAll()).toEqual(exportedBefore);
         expect((await store.recall('vault path staging', 5))[0].id).toBe(textId);
     });

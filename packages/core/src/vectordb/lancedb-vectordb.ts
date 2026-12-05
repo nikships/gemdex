@@ -31,25 +31,13 @@ const processWriteQueues = new Map<string, Promise<void>>();
 // filter like `relativePath == 'x'` fails with "No field named relativepath".
 // Double-quoted identifiers also collide with string-literal matching in some
 // query modes; backticks reliably reference case-sensitive column names.
-const CAMEL_CASE_COLUMNS = ['relativePath', 'startLine', 'endLine', 'fileExtension'];
-
 function translateFilter(expr: string): string {
-    let out = expr;
-    for (const col of CAMEL_CASE_COLUMNS) {
-        // Match the column as a whole word so we don't quote substrings that
-        // happen to appear inside string literals.
-        const re = new RegExp(`(?<![\`"\\w])${col}(?![\`"\\w])`, 'g');
-        out = out.replace(re, `\`${col}\``);
-    }
-    // Existing callers may pass Python-style `==` for equality; LanceDB /
-    // DataFusion only recognise `=`. Translate while preserving `!=`, `<=`,
-    // `>=`, `===` (left alone — not a valid operator), and the contents of
-    // string literals (which may legitimately contain `==`).
-    out = out.replace(
-        /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|!=|<=|>=|===|==/g,
-        match => (match === '==' ? '=' : match),
+    // Consume quoted values and identifiers whole: a portable parent id can
+    // contain any of the column names, a doubled quote, or the text `==`.
+    return expr.replace(
+        /'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|!=|<=|>=|===|==|\b(relativePath|startLine|endLine|fileExtension)\b/g,
+        (token, column) => column ? `\`${column}\`` : token === '==' ? '=' : token,
     );
-    return out;
 }
 
 interface StoredRow extends Record<string, unknown> {
@@ -255,7 +243,9 @@ export class LanceDBVectorDatabase implements VectorDatabase {
         if (documents.length === 0) return;
         const db = await this.connection();
         const table = await db.openTable(collectionName);
-        await table.mergeInsert('id').whenMatchedUpdateAll().whenNotMatchedInsertAll()
+        // A portable parent ending in ::att can have a text row with the same
+        // id as another parent's media row. Scope writes to both keys.
+        await table.mergeInsert(['id', '`relativePath`']).whenMatchedUpdateAll().whenNotMatchedInsertAll()
             .execute(documents.map(doc => this.documentToRow(doc)));
     }
 
@@ -394,12 +384,13 @@ export class LanceDBVectorDatabase implements VectorDatabase {
         });
     }
 
-    async delete(collectionName: string, ids: string[]): Promise<void> {
+    async delete(collectionName: string, ids: string[], filter?: string): Promise<void> {
         if (ids.length === 0) return;
         const db = await this.connection();
         const table = await db.openTable(collectionName);
         const escaped = ids.map(id => `'${id.replace(/'/g, "''")}'`).join(', ');
-        await table.delete(`id IN (${escaped})`);
+        const byId = `id IN (${escaped})`;
+        await table.delete(filter ? `${byId} AND (${translateFilter(filter)})` : byId);
     }
 
     async query(

@@ -40,9 +40,7 @@ and desktop sidecar manage only the local pool.
 
 ### Upgrade from earlier releases
 
-From the previous (text-only) EmbeddingGemma 2 release, run `npx gemdex-mcp install`
-once more: the runtime now includes the vision and audio towers, and the 1.2 GB
-weights are reused locally. No migration is needed; text vectors are unchanged.
+**From v1.0.53:** update clients sharing this library, then run `npx gemdex-mcp@latest status`. The full runtime from v1.0.52 is reused if present; run `npx gemdex-mcp@latest install` only if missing. If the status reports pending memories, `npx gemdex-mcp@latest migrate` restores missing media search entries from their saved bytes. The text-only release did not delete the files. Existing text vectors, new memories and edits are retained. Do not delete the library or replace it with an old export. See the [backup and recovery guide](../../docs/MLX_MODELS.md#upgrade-from-earlier-releases).
 
 Earlier releases stored BGE-M3 vectors in `memories_mlx_bge_m3_8bit` or Gemini
 vectors in `memories`. After upgrading, run `npx gemdex-mcp install` (the
@@ -62,8 +60,8 @@ unsearchable.
 | Command | Purpose |
 |---------|---------|
 | `npx gemdex-mcp install` | Download and verify runtime/model |
-| `npx gemdex-mcp migrate` | Re-embed legacy memories |
-| `npx gemdex-mcp status` | Show model, legacy count, store and Claude Code readiness |
+| `npx gemdex-mcp migrate` | Restore missing media vectors and migrate legacy indexes |
+| `npx gemdex-mcp status` | Show model, count of memories needing repair, store and inference readiness |
 | `npx gemdex-mcp backfill-transcripts [--force] [--dry-run]` | Attach transcript files referenced by existing digest footers |
 | `npx gemdex-mcp ingest-history [--source claude\|factory\|codex\|antigravity\|PATH]... [--model haiku] [--dry-run]` | Digest new local sessions |
 

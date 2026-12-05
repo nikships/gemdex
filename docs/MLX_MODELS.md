@@ -142,14 +142,15 @@ loads. The installer does not change settings or index tables.
 
 ### Upgrade from earlier releases
 
-**From the text-only EmbeddingGemma 2 release:** run `npx gemdex-mcp install`
-again (new install id; the weights are reused locally). No migration: the
-worker produces the same text vectors as the earlier curated runtime (cosine
-1.0 in one venv; 0.99984 minimum across the mlx 0.32.3 → 0.32.4 upgrade, which
-is Metal rounding). Media saved before this release stays an unembedded blob
-until its memory is next updated or re-imported, which embeds it.
+**Returning from v1.0.53 (text-only):** update the desktop app and all stdio clients sharing the library. Quit older writers. Do **not** delete `~/.gemdex`, downgrade the database, or import an older export over the current library: those actions can lose newer edits. For a backup, quit the clients and copy the existing library, including the LanceDB directory and `~/.gemdex/blobs`, together.
 
-**From BGE-M3 or Gemini:** `npx gemdex-mcp migrate` (or Settings → Migrate in
+1. Open the updated app or run `npx gemdex-mcp@latest status`. If the full multimodal runtime from v1.0.52 is still installed, it works immediately; no download is needed. If only the compact runtime is installed, confirm **Install local model** or run `npx gemdex-mcp@latest install`. A fresh full install is about 1.45 GB. Installing the model does not modify the library.
+2. If no index repair is reported, you're done. Installing v1.0.53 alone did not remove search entries. Its optional migration, edits and imports could leave supported media without vectors. The original files remained stored.
+3. If the toolbar offers **Restore search…**, click it and confirm. The same action is available in **Settings → Storage & appearance** or as `npx gemdex-mcp@latest migrate`. Gemdex regenerates missing image/audio/video search entries from local files, preserving already-indexed media, text vectors, memory IDs, timestamps, captions and files. Text search stays available if media repair is the only pending work. Rerunning the repair skips completed entries. Nothing is sent to an AI service.
+
+Repair is not undelete. It cannot recreate attachment bytes or memories explicitly deleted by a user or another tool. Recover missing originals from a backup rather than overwriting the current library. PDFs and text transcript attachments remain readable files; their bytes are not embedded locally.
+
+**From BGE-M3 or Gemini:** `npx gemdex-mcp migrate` (or **Restore search…** in
 the desktop app) moves parents from every older index into
 `memories_mlx_embeddinggemma2_8bit`, in order: `memories_mlx_bge_m3_8bit`
 (BGE-M3 releases), then `memories` (Gemini releases). `MemoryStore` takes them
@@ -159,15 +160,13 @@ memory into the new index. Migration re-embeds each stored chunk's text and each
 stored image/audio/video blob, preserves metadata, timestamps and attachment
 blobs, and commits destination rows before deleting source rows. A parent with
 nothing else to embed gets a title row. Legacy PDFs stay readable blobs, since
-EmbeddingGemma 2 has no PDF input. A file the model cannot decode also stays a
-readable, unsearchable blob rather than failing the migration. Stable row ids
+EmbeddingGemma 2 has no PDF input. An index repair cannot reconstruct missing
+or undecodable file bytes. Stable row ids
 make it rerunnable. A parent left in two old indexes by an interrupted
 migration is counted once.
 
-An upgraded npx package reports the model as not installed until
-`npx gemdex-mcp install` runs again (new install id), so the order is
-**install, then migrate**. An older desktop app or sidecar still writes to the
-BGE-M3 table; rerunning migrate picks those writes up.
+Run **install only if needed, then migrate**. Rerunning migrate picks up writes
+from any older clients that still used a legacy index or text-only runtime.
 
 ### Inference lifecycle
 

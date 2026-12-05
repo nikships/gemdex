@@ -144,14 +144,27 @@ test('GET /settings/embedding reports not-installed without legacyMemories befor
     assert.deepEqual(await getStatus(), { installed: false, model: MLX_MODEL, status: 'not-installed' });
 });
 
-test('GET /settings/embedding counts legacy memories once the model is installed', async () => {
+test('GET /settings/embedding distinguishes media-only repair from incompatible indexes', async () => {
     markModelInstalled(rootDir);
-    assert.deepEqual(await getStatus(), { installed: true, model: MLX_MODEL, status: 'installed', legacyMemories: 0 });
+    assert.deepEqual(await getStatus(), { installed: true, model: MLX_MODEL, status: 'installed', legacyMemories: 0, requiresReembedding: false });
+
+    const textOnly = new LocalMemoryBackend({
+        embedding: new FakeEmbedding(),
+        vectorDatabase: new LanceDBVectorDatabase({ uri: path.join(rootDir, 'lance') }),
+        blobStore: new FileBlobStore(path.join(rootDir, 'blobs')),
+    });
+    const archived = await textOnly.importRecords([{ id: 'photo', title: 'Sketch', content: '', createdAt: 1, updatedAt: 2,
+        attachments: [{ mimeType: 'image/png', data: Buffer.from('archived fixture').toString('base64') }] }]);
+    assert.equal(archived.imported, 1);
+    const mediaOnly = await getStatus();
+    assert.equal(mediaOnly.legacyMemories, 1);
+    assert.equal(mediaOnly.requiresReembedding, false);
 
     await seedLegacyMemories(rootDir, 2);
     const status = await getStatus();
     assert.equal(status.status, 'installed');
-    assert.equal(status.legacyMemories, 2);
+    assert.equal(status.legacyMemories, 3);
+    assert.equal(status.requiresReembedding, true);
 });
 
 test('POST to an unknown local model action answers 404', async () => {
@@ -219,6 +232,12 @@ test('migrate runs as a job, then mounts the store and reports the new status', 
     const config = (await (await fetch(base + '/config')).json()) as { configured: boolean; embedding: LocalModelStatus };
     assert.equal(config.configured, true);
     assert.equal(config.embedding.message, 'Migration complete.');
+
+    await seedLegacyMemories(rootDir, 1);
+    const refreshed = await getStatus();
+    assert.equal(refreshed.legacyMemories, 1);
+    assert.equal(refreshed.requiresReembedding, true);
+    assert.equal(refreshed.message, undefined);
 });
 
 test('a migrate that cannot embed reports an error job and keeps legacy memories', async () => {

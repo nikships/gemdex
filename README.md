@@ -123,6 +123,8 @@ files, 100 MiB each. PDFs are not supported locally. Use a local `path` or
 inline base64 `data` + `mimeType`; every attachment is readable through
 `read_attachment`.
 
+**Updated to v1.0.53's text-only model?** Update the app and stdio clients normally. The full model from v1.0.52 is reused if present. If the app offers to restore media search, confirm it to rebuild missing search entries from your existing files. No re-import or database downgrade is needed. [Recovery and backup instructions](docs/MLX_MODELS.md#upgrade-from-earlier-releases).
+
 The self-hosted server supports Gemini multimodal embedding and media recall
 through `/v1`. HTTP MCP attachment inputs are inline base64 only, never
 client filesystem paths. See the [/v1 contract](docs/BYOI_REMOTE_MODE.md).

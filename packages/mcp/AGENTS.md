@@ -42,10 +42,10 @@ release. Its writes use temporary files and user-only permissions.
   changing the installer.
 - All seven tools remain discoverable before installation and return setup
   guidance without running handlers. Subsequent calls can see installation.
+- On rollback from v1.0.53 reuse the full v1.0.52 install if present. `migrate` also repairs missing media rows in the current index using retained blobs. Expose the distinct affected parent count as `legacyMemories`; `requiresReembedding` is true only for incompatible older indexes. Do not block text search or hygiene for media-only repair.
 - **Upgrade from earlier releases:** `npx gemdex-mcp migrate` re-embeds the
   legacy `memories_mlx_bge_m3_8bit` (BGE-M3) and `memories` (Gemini) tables into
-  `memories_mlx_embeddinggemma2_8bit`. Upgraded installs need `install` first
-  (new install id); install does not migrate.
+  `memories_mlx_embeddinggemma2_8bit`. Install the full runtime first if missing; install does not migrate.
   Recall and hygiene refuse to run while legacy rows remain; list/get/update/
   delete/export remain available once the model is installed. Preserve legacy
   attachment bytes and timestamps. Do not compare vectors across these tables.
@@ -94,7 +94,7 @@ Do not treat Origin as a replacement for token authentication.
 
 Poll `GET /settings/embedding` for install/migration jobs. Status is
 `not-installed | installed | installing | migrating | error`, with optional
-`message`, `completed`, `total`, `legacyMemories`. A concurrent model job
+`message`, `completed`, `total`, `legacyMemories`, `requiresReembedding`. A concurrent model job
 returns 409; migration before installation returns 400.
 
 `configured` means the store is mounted, not that inference or migration is

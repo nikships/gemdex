@@ -533,7 +533,13 @@ export function createServer(ctx: ServeContext): http.Server {
             }
 
             if (pathname === '/settings/embedding' && method === 'GET') {
-                sendJson(res, 200, ctx.localModelJob ?? await localModelStatusWithLegacy(clientConfigStore(ctx)), corsHeaders);
+                // Another app or CLI can change the index after a successful job.
+                const job = ctx.localModelJob;
+                const latest = job && job.status !== 'installed' ? job : await localModelStatusWithLegacy(clientConfigStore(ctx));
+                if (job?.status === 'installed' && ctx.localModelJob === job && (
+                    job.legacyMemories !== latest.legacyMemories || job.requiresReembedding !== latest.requiresReembedding
+                )) ctx.localModelJob = undefined;
+                sendJson(res, 200, ctx.localModelJob ?? latest, corsHeaders);
                 return;
             }
             if (pathname.startsWith('/settings/embedding/') && method === 'POST') {

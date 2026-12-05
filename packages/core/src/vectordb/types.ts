@@ -115,7 +115,7 @@ export interface VectorDatabase {
      */
     insertHybrid(collectionName: string, documents: VectorDocument[]): Promise<void>;
 
-    /** Atomic per-table upsert by row id, required for local text migration. */
+    /** Atomic per-table upsert by (relativePath, id), required for local migration. */
     upsertHybrid?(collectionName: string, documents: VectorDocument[]): Promise<void>;
 
     /** Cross-process exclusion for multi-table memory mutations, when local. */
@@ -141,8 +141,9 @@ export interface VectorDatabase {
      * Delete documents
      * @param collectionName Collection name
      * @param ids Document ID array
+     * @param filter Optional additional scope (e.g. the parent that owns these rows)
      */
-    delete(collectionName: string, ids: string[]): Promise<void>;
+    delete(collectionName: string, ids: string[], filter?: string): Promise<void>;
 
     /**
      * Query documents with filter conditions
