@@ -101,9 +101,9 @@ private struct HygieneOverview: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if !model.hygieneIsReady {
-                        InferenceReadinessAlert(blockedFeature: "Analysis is disabled until an AI provider is ready. The local scan below still works.")
+                        InferenceReadinessAlert(blockedFeature: "Analysis needs an AI provider. Scanning for duplicates runs locally without one.")
                     }
-                    if hygiene.legacyMemories > 0 {
+                    if !hygiene.canScan {
                         migrateNotice
                     }
                     if hygiene.lastReportOpenCount > 0 {
@@ -134,11 +134,11 @@ private struct HygieneOverview: View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "arrow.triangle.2.circlepath").font(.title3).foregroundStyle(Brand.gold)
             VStack(alignment: .leading, spacing: 6) {
-                Text("\(hygiene.legacyMemories) memories need a one-time re-embed").font(.callout.bold())
-                Text("They were saved with an older embedding model, so they can't be compared yet. Migrating runs on this Mac and keeps every memory.")
+                Text("Restore search before scanning").font(.callout.bold())
+                Text("Some memories use an older embedding model. Update their index on this Mac so the scan can compare them.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Open Storage & Models") { model.openActivity(.embedding) }
+                Button("Open Storage & appearance") { model.openActivity(.embedding) }
                     .brandSecondary()
             }
         }
@@ -187,7 +187,7 @@ private struct HygieneOverview: View {
                     }
                 }
             } else if !hygiene.scanning {
-                Text(hygiene.canScan ? "Scan to find groups of similar memories. It runs locally and costs nothing." : "Scanning is available after the re-embed above.")
+                Text(hygiene.canScan ? "Scan to find groups of similar memories. It runs locally and costs nothing." : "Scanning is available after search is restored.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 4) {

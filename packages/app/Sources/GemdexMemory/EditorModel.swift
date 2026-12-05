@@ -21,17 +21,16 @@ final class EditorModel: ObservableObject {
     @Published private(set) var attachNotice: String?
 
     /// nil while composing a brand-new memory.
-    private(set) var memoryID: String?
-    private(set) var createdAt: Double = 0
-    private(set) var updatedAt: Double = 0
+    private var original: Memory?
+    var memoryID: String? { original?.id }
 
     weak var appModel: AppModel?
 
     var isEditingExisting: Bool { memoryID != nil }
 
     var metaText: String {
-        guard isEditingExisting else { return "New memory" }
-        return "Created \(Self.fmt(createdAt)) · Updated \(Self.fmt(updatedAt))"
+        guard let original else { return "New memory" }
+        return "Created \(Self.fmt(original.createdAt)) · Updated \(Self.fmt(original.updatedAt))"
     }
 
     /// Stored attachments that will survive the next save.
@@ -49,21 +48,17 @@ final class EditorModel: ObservableObject {
     // MARK: - Loading
 
     func startNew() {
-        memoryID = nil
+        original = nil
         title = ""
         content = ""
         attachments = []
         resetAttachmentEdits()
-        createdAt = 0
-        updatedAt = 0
     }
 
     func load(_ memory: Memory) {
-        memoryID = memory.id
+        original = memory
         title = memory.title
         content = memory.content
-        createdAt = memory.createdAt
-        updatedAt = memory.updatedAt
         attachments = memory.attachments
         resetAttachmentEdits()
     }
@@ -134,12 +129,15 @@ final class EditorModel: ObservableObject {
 
         let titleArg = title.trimmingCharacters(in: .whitespaces)
         do {
-            if let memoryID {
+            if let original {
+                let memoryID = original.id
                 let uploads: [AttachmentUpload]? = attachmentListChanged
                     ? try await buildUploads(memoryID: memoryID, api: api)
                     : nil
                 saveProgress = pending.isEmpty ? "Saving…" : "Saving and embedding media — this can take a few seconds…"
-                try await api.updateMemory(memoryID, content: content, title: titleArg, attachments: uploads)
+                if uploads != nil || content != original.content || title != original.title {
+                    try await api.updateMemory(memoryID, content: content, title: titleArg, attachments: uploads)
+                }
                 let captions = uploads == nil ? changedCaptions : []
                 if !captions.isEmpty {
                     try await api.updateCaptions(memoryID, captions: captions)
@@ -178,9 +176,12 @@ final class EditorModel: ObservableObject {
                 saveProgress = "Reading \(attachment.suggestedFilename)…"
                 let bytes = try await api.attachmentBytes(memoryId: memoryID, attachmentId: attachment.id)
                 let data = bytes.data
+                guard data.count == attachment.byteLength else {
+                    throw APIError(status: -1, message: "Couldn't read all of \(attachment.suggestedFilename). No files were replaced.")
+                }
                 let encoded = await Task.detached(priority: .userInitiated) { data.base64EncodedString() }.value
-                let trimmed = caption(for: attachment).trimmingCharacters(in: .whitespacesAndNewlines)
-                uploads.append(AttachmentUpload(id: attachment.id, mimeType: attachment.mimeType, data: encoded, caption: trimmed))
+                let caption = captionDrafts[attachment.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? attachment.caption
+                uploads.append(AttachmentUpload(id: attachment.id, mimeType: attachment.mimeType, data: encoded, caption: caption))
             }
         }
         for file in pending {

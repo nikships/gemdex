@@ -37,12 +37,6 @@ struct SidebarView: View {
                 .textFieldStyle(.plain)
                 .font(.callout)
                 .onSubmit { Task { await model.runSearch() } }
-                .onChange(of: model.filterText) { _ in
-                    // Editing the query returns to the live local-title filter
-                    // until the next Return-triggered semantic search. A file
-                    // query keeps its results; Return re-runs with the new text.
-                    if model.searchFile == nil, model.searchState != .idle { model.searchState = .idle }
-                }
             Button { pickSearchFile() } label: {
                 Image(systemName: "photo.on.rectangle.angled").foregroundStyle(.secondary)
             }
@@ -134,6 +128,7 @@ struct SidebarView: View {
                         Button("Delete", role: .destructive) {
                             Task {
                                 await model.openMemory(memory.id)
+                                guard model.selectedID == memory.id else { return }
                                 await model.deleteSelected()
                             }
                         }

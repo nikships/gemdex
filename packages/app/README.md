@@ -17,10 +17,7 @@ The app manages the local `~/.gemdex` store on this Mac. Storage and embedding n
   the setup screen offers an explicit, confirmed install of the MLX runtime and
   model (about 1.5 GB to download and 1.9 GB on disk, Apple Silicon required). The memory manager unlocks once
   the model is installed.
-- **Storage & Models** settings show the local model status and the install
-  control. When memories saved with an earlier embedding model (BGE-M3 or Gemini) remain,
-  a notice offers a confirmed **Migrate N memories** action that re-embeds them
-  locally.
+- **Upgrading from v1.0.53:** If the full model is still installed, Gemdex reuses it. If not, Setup offers the confirmed install. When saved media is missing from search, choose **Restore media search…** in the toolbar or **Settings → Storage & appearance**. Text search and duplicate scans still work. If some memories also use an older index, **Restore search…** handles both in one pass. If the index is up to date, no action is needed.
 - **Ingest Chat History** finds new sessions in detected or added folders. Filter by time, project, or search, then select all shown. The footer estimates the visible selection; hidden rows are not submitted. Open a saved digest from the results, or retry just the failures.
 - **Memory Hygiene** scans locally without an AI account. Adjust similarity, then choose **Analyze** for model recommendations. Review one group at a time or select suggestions across groups. **Keep All** dismisses a group; deleting requires a separate confirmation. Bulk deletion leaves keepers and memories with attachments alone.
 - **Settings → AI provider** selects Claude Code (Haiku with the existing login) or OpenRouter. For OpenRouter, save a key, choose a structured-output model and optionally test it with one small request. The selected provider receives session or memory text only when inference runs. OpenRouter bills your key; Claude subscription estimates are API list-price equivalents.

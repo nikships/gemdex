@@ -48,7 +48,15 @@ final class AppModel: ObservableObject {
     @Published var statusIsError: Bool = false
 
     @Published var memories: [MemorySummary] = []
-    @Published var filterText: String = ""
+    @Published var filterText: String = "" {
+        didSet {
+            // A file query keeps its results until Return. For a text-only
+            // query, a late response must not replace the new title filter.
+            guard filterText != oldValue, searchFile == nil else { return }
+            searchGeneration += 1
+            searchState = .idle
+        }
+    }
     @Published var selectedID: String?
 
     @Published private(set) var config: ConfigSummary?
@@ -204,7 +212,7 @@ final class AppModel: ObservableObject {
         config = cfg
         let wasRunning = embeddingStatus?.isRunning == true || activities[.embedding]?.isActive == true
         if !embeddingRequestPending && (cfg.embedding.isRunning || !wasRunning) {
-            embeddingStatus = cfg.embedding
+            updateEmbeddingStatus(cfg.embedding, fromConfig: true)
             if cfg.embedding.isRunning {
                 trackRunningEmbedding(cfg.embedding)
             }
@@ -597,7 +605,8 @@ final class AppModel: ObservableObject {
         settingsPage = page
         showIngest = false
         showHygiene = false
-        isEditorOpen = false
+        // Settings overlays the editor. Keep its draft and selection when
+        // returning from restoration progress.
         showSettings = true
     }
 
@@ -1094,7 +1103,7 @@ final class AppModel: ObservableObject {
         guard let config else { return "Local: loading…" }
         switch embeddingStatus?.status ?? config.embedding.status {
         case "installing": return "Local: installing model"
-        case "migrating": return "Local: migrating memories"
+        case "migrating": return "Restoring search…"
         case "error": return "Local: model error"
         case "not-installed": return "Local: model not installed"
         default: return config.configured ? "Local: EmbeddingGemma 2 (MLX)" : "Local: model not installed"
@@ -1112,10 +1121,22 @@ final class AppModel: ObservableObject {
         embeddingRequestPending || embeddingStatus?.isRunning == true || activities[.embedding]?.isActive == true
     }
 
+    private func updateEmbeddingStatus(_ snapshot: EmbeddingStatus, fromConfig: Bool = false) {
+        var state = snapshot
+        // The cheap config probe and job progress don't inventory the store.
+        // Keep the last inventory for this model; an explicit zero supersedes it.
+        if (fromConfig || state.status == "migrating"), state.installed, state.legacyMemories == nil,
+           let previous = embeddingStatus, previous.installed, previous.model == state.model {
+            state.legacyMemories = previous.legacyMemories
+            state.requiresReembedding = state.requiresReembedding ?? previous.requiresReembedding
+        }
+        embeddingStatus = state
+    }
+
     private func trackRunningEmbedding(_ state: EmbeddingStatus) {
         upsertActivity(.running(
             kind: .embedding,
-            title: state.status == "installing" ? "Installing local embedding model" : "Migrating memories to the local model",
+            title: state.status == "installing" ? "Installing local embedding model" : "Restoring search",
             completed: state.completed ?? 0,
             total: state.total ?? 0,
             detail: state.message,
@@ -1134,13 +1155,13 @@ final class AppModel: ObservableObject {
             let wasRunning = previous?.isRunning == true || activities[.embedding]?.isActive == true
             let wasMigrating = previous?.status == "migrating"
             let latest = try await api.embeddingStatus()
-            embeddingStatus = latest
+            updateEmbeddingStatus(latest)
             embeddingError = nil
             if latest.isRunning {
                 trackRunningEmbedding(latest)
             } else if wasRunning {
                 let failed = latest.status == "error"
-                let job = wasMigrating ? "Migration" : "Local model install"
+                let job = wasMigrating ? "Search restoration" : "Local model install"
                 // The finished status may omit counters; keep the last polled ones.
                 let total = latest.total ?? previous?.total ?? 0
                 let completed = latest.completed ?? (failed ? previous?.completed ?? 0 : total)
@@ -1173,7 +1194,7 @@ final class AppModel: ObservableObject {
             case .install: latest = try await api.installEmbedding()
             case .migrate: latest = try await api.migrateEmbedding()
             }
-            embeddingStatus = latest
+            updateEmbeddingStatus(latest)
             if latest.isRunning {
                 trackRunningEmbedding(latest)
             } else {
@@ -1192,10 +1213,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Memories still in an older (BGE-M3 or Gemini) index (0 when none or unknown).
+    /// Distinct parents needing search restoration (0 when none or unknown).
     var legacyMemoryCount: Int {
         guard let state = embeddingStatus, state.installed else { return 0 }
         return state.legacyMemories ?? 0
+    }
+
+    var restoreActionTitle: String {
+        embeddingStatus?.requiresReembedding == false ? "Restore media search" : "Restore search"
     }
 
     func setStatus(_ text: String, isError: Bool = false) {

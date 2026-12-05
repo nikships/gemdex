@@ -22,9 +22,9 @@ struct Attachment: Codable, Identifiable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
-        mimeType = (try? c.decode(String.self, forKey: .mimeType)) ?? "application/octet-stream"
-        byteLength = (try? c.decode(Int.self, forKey: .byteLength)) ?? 0
-        caption = try? c.decode(String.self, forKey: .caption)
+        mimeType = try c.decode(String.self, forKey: .mimeType)
+        byteLength = try c.decode(Int.self, forKey: .byteLength)
+        caption = try c.decodeIfPresent(String.self, forKey: .caption)
         let raw = (try? c.decode(String.self, forKey: .kind))?.trimmingCharacters(in: .whitespaces) ?? ""
         kind = raw.isEmpty ? "file" : raw
     }
@@ -120,7 +120,9 @@ struct Memory: Codable, Identifiable, Hashable, Sendable {
         id = try c.decode(String.self, forKey: .id)
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         content = (try? c.decode(String.self, forKey: .content)) ?? ""
-        attachments = (try? c.decode([Attachment].self, forKey: .attachments)) ?? []
+        // The editor can replace this entire list. Never open a partial or
+        // missing inventory as if the memory had no attachments.
+        attachments = try c.decode([Attachment].self, forKey: .attachments)
         createdAt = (try? c.decode(Double.self, forKey: .createdAt)) ?? 0
         updatedAt = (try? c.decode(Double.self, forKey: .updatedAt)) ?? 0
     }
@@ -168,9 +170,10 @@ struct EmbeddingStatus: Codable, Equatable, Sendable {
     let message: String?
     let completed: Int?
     let total: Int?
-    /// Memories still in an older (BGE-M3 or Gemini) index that need re-embedding.
-    /// Present once the model is installed.
+    /// Distinct parents needing missing media vectors or an older-index migration.
     var legacyMemories: Int? = nil
+    /// Only incompatible older indexes block scans; missing media vectors do not.
+    var requiresReembedding: Bool? = nil
 
     var isRunning: Bool { status == "installing" || status == "migrating" }
 }

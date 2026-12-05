@@ -118,8 +118,9 @@ ingestion of new sessions; see the
 `GET /hygiene/status`, `POST /hygiene/cancel`, `POST /hygiene/apply`,
 `POST /hygiene/dismiss`. `PUT /memories/:id` always sends content/title and
 sends `attachments` only when files were added or removed. That list REPLACES
-the stored one, so the editor re-fetches the bytes of every kept attachment and
-re-sends them with their `id` and `caption`; `attachments: []` clears. Caption-only
+the stored one: reject malformed editor inventories and abort the PUT if the full
+bytes of any retained file cannot be read. Re-send each with its original ID,
+MIME and caption unless edited; `attachments: []` clears. Caption-only
 edits go through `PATCH /memories/:id/attachments` and never re-embed. Requests
 that carry media use a separate `URLSession` with a 15-minute timeout, since
 the model embeds the files before the sidecar answers.
@@ -151,17 +152,8 @@ message, and determinate progress. `POST /settings/embedding/install`
 already running and the app reconciles by polling. When it finishes,
 `syncConfigGate()` re-runs so a fresh install mounts the manager.
 
-`EmbeddingStatus.legacyMemories` (optional, present once installed) counts
-memories still in an older (BGE-M3 or Gemini) index. When it is > 0, Storage & Models shows
-a notice with a confirmed **Migrate N memories** button that calls
-`POST /settings/embedding/migrate`. It behaves like install: `202` with
-`status: "migrating"` and `completed`/`total` counters, polled through
-`GET /settings/embedding` until it returns to `installed` (message
-"Migration complete.", `legacyMemories` = what is left) or `error` (message =
-error text); `409` if a job is already running. Both jobs share
-`AppModel.startEmbeddingJob`, the `.embedding` Activity Center row, and the
-same status/error/request-exclusion state; `syncConfigGate()` re-runs when a
-job finishes, which also reloads the memory list.
+- Use `GET /settings/embedding` for the inventory: `legacyMemories` counts distinct parents needing missing media vectors or older-index migration. Preserve that count across cheap `/config` probes and job progress that omit it. Only `requiresReembedding: true` blocks duplicate scans.
+- A positive count exposes a restore action in the toolbar and Storage & appearance. Only confirmation sends `POST /settings/embedding/migrate`. Reuse the install job's exclusion, polling and Activity Center progress. Zero means no prompt or rebuild.
 
 ### Inference settings
 

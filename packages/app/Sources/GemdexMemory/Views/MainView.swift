@@ -27,6 +27,13 @@ struct MainView: View {
         .navigationTitle("Gemdex Memory")
         .navigationSubtitle(model.statusText)
         .toolbar { toolbarContent }
+        .task {
+            // /config may omit the inventory. Check once when the manager
+            // opens instead of counting the entire library on every poll.
+            if model.embeddingStatus?.legacyMemories == nil && !model.embeddingIsBusy {
+                await model.refreshEmbeddingStatus()
+            }
+        }
         .alert(item: $model.importAlert) { alert in
             Alert(title: Text(alert.title), message: Text(alert.message), dismissButton: .default(Text("OK")))
         }
@@ -177,6 +184,23 @@ struct BackendBadge: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
+        if model.legacyMemoryCount > 0 && !model.embeddingIsBusy && !(model.showSettings && model.settingsPage == .storage) {
+            RestoreSearchButton(opensProgress: true) {
+                Label("\(model.restoreActionTitle)…", systemImage: "arrow.triangle.2.circlepath")
+                    .labelStyle(.titleAndIcon)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .glassSurfaceInteractive(cornerRadius: 999)
+            }
+            .buttonStyle(.plain)
+            .help("Restore missing search entries on this Mac")
+        } else {
+            status
+        }
+    }
+
+    private var status: some View {
         HStack(spacing: 6) {
             Circle()
                 .fill(color)

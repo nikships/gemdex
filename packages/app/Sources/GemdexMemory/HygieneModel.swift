@@ -159,6 +159,9 @@ final class HygieneModel: ObservableObject {
                 return
             }
             if phase == .review, let report = loaded.report { merge(report: report) }
+            if app?.embeddingStatus?.legacyMemories == nil && app?.embeddingIsBusy == false {
+                await app?.refreshEmbeddingStatus()
+            }
             if phase == .loading { phase = .overview }
             if phase == .overview && scan == nil && !scanning && canScan {
                 await runScan()
@@ -170,12 +173,11 @@ final class HygieneModel: ObservableObject {
         }
     }
 
-    /// Hygiene needs every memory in the current embedding index.
-    var legacyMemories: Int { app?.embeddingStatus?.legacyMemories ?? 0 }
-    var canScan: Bool { legacyMemories == 0 }
+    /// Missing same-index media vectors don't invalidate duplicate comparisons.
+    var canScan: Bool { app?.embeddingStatus?.requiresReembedding != true }
 
     func runScan() async {
-        guard let api = app?.api else { return }
+        guard canScan, let api = app?.api else { return }
         scanGeneration += 1
         let generation = scanGeneration
         scanning = true

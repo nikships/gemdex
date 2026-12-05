@@ -29,6 +29,10 @@ let package = Package(
             path: "Sources/GemdexMemory",
             swiftSettings: swiftSettings,
             linkerSettings: linkerSettings
+        ),
+        .testTarget(
+            name: "GemdexMemoryTests",
+            dependencies: ["GemdexMemory"]
         )
     ]
 )

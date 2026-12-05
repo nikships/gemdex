@@ -13,8 +13,8 @@ struct SetupView: View {
                 ActivityRail(hiding: .embedding)
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Install the local embedding model").font(.title3.bold())
-                        Text("Gemdex embeds memories on this Mac with EmbeddingGemma 2 running on MLX. Nothing leaves your machine, and no API key is needed. The download is about 1.5 GB (about 1.9 GB on disk) and runs once.")
+                        Text("Set up local search").font(.title3.bold())
+                        Text("Search text, images, audio and video on this Mac with EmbeddingGemma 2. If you used the lightweight model in v1.0.53, install the full model to search media again. Your memories and files stay in place.")
                             .font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -61,7 +61,6 @@ struct EmbeddingModelPanel: View {
     let allowsMigration: Bool
 
     @State private var confirmInstall = false
-    @State private var confirmMigration = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -103,7 +102,7 @@ struct EmbeddingModelPanel: View {
                         .disabled(model.embeddingRequestPending)
                     if model.embeddingRequestPending { ProgressView().controlSize(.small) }
                 }
-                if allowsMigration && model.legacyMemoryCount > 0 {
+                if allowsMigration && model.legacyMemoryCount > 0 && !state.isRunning {
                     legacyNotice(count: model.legacyMemoryCount)
                 }
             } else {
@@ -122,28 +121,18 @@ struct EmbeddingModelPanel: View {
         } message: {
             Text("Downloads the MLX runtime and the EmbeddingGemma 2 model (about 1.5 GB to download, 1.9 GB on disk) to this Mac. Requires Apple Silicon. Keep Gemdex running until it finishes.")
         }
-        .alert(migrateTitle, isPresented: $confirmMigration) {
-            Button("Cancel", role: .cancel) {}
-            Button("Migrate") { Task { await model.startEmbeddingJob(.migrate) } }
-        } message: {
-            Text("Re-embeds memories saved with an earlier embedding model so they show up in search. This can take a while; keep Gemdex running.")
-        }
-    }
-
-    private var migrateTitle: String {
-        let n = model.legacyMemoryCount
-        return "Migrate \(n) \(n == 1 ? "memory" : "memories") to the local model?"
     }
 
     private func legacyNotice(count: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("\(count) \(count == 1 ? "memory is" : "memories are") still in an older embedding index and will not appear in search until re-embedded.",
+            Label("\(model.restoreActionTitle) for \(count) \(count == 1 ? "memory" : "memories")",
                   systemImage: "arrow.triangle.2.circlepath")
-                .font(.callout)
+                .font(.callout.bold())
+            Text(model.embeddingStatus?.restorationDetail ?? "")
+                .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Migrate \(count) \(count == 1 ? "memory" : "memories")…") { confirmMigration = true }
+            RestoreSearchButton { Text("\(model.restoreActionTitle)…") }
                 .brandPrimary()
-                .disabled(model.embeddingIsBusy)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -152,9 +141,9 @@ struct EmbeddingModelPanel: View {
 
     private func statusTitle(_ state: EmbeddingStatus) -> String {
         switch state.status {
-        case "installed": return "Installed"
+        case "installed": return state.legacyMemories == 0 ? "Installed · Search is up to date" : "Installed"
         case "installing": return "Installing…"
-        case "migrating": return "Migrating memories…"
+        case "migrating": return "Restoring search…"
         case "error": return "Needs attention"
         default: return "Not installed"
         }
@@ -175,5 +164,38 @@ struct EmbeddingModelPanel: View {
         case "error": return Brand.terracotta
         default: return Brand.gold
         }
+    }
+}
+
+private extension EmbeddingStatus {
+    var restorationDetail: String {
+        switch requiresReembedding {
+        case false: return "Text search and duplicate scans already work. Index the saved images, audio and video that are missing from media search."
+        case true: return "Some memories use an older index. Update them to enable search and duplicate scans, and index any missing media."
+        case nil: return "Update memories from older indexes and index any saved media missing from search."
+        }
+    }
+}
+
+/// Both entry points confirm the same local job; neither starts it on appearance.
+struct RestoreSearchButton<Label: View>: View {
+    @EnvironmentObject var model: AppModel
+    @State private var confirming = false
+    var opensProgress = false
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        let count = model.legacyMemoryCount
+        Button { confirming = true } label: { label() }
+            .disabled(model.embeddingIsBusy || count == 0)
+            .alert("\(model.restoreActionTitle) for \(count) \(count == 1 ? "memory" : "memories")?", isPresented: $confirming) {
+                Button("Cancel", role: .cancel) {}
+                Button(model.restoreActionTitle) {
+                    if opensProgress { model.openActivity(.embedding) }
+                    Task { await model.startEmbeddingJob(.migrate) }
+                }
+            } message: {
+                Text("\(model.embeddingStatus?.restorationDetail ?? "") Your memories and files stay on this Mac. Keep Gemdex open until it finishes.")
+            }
     }
 }
