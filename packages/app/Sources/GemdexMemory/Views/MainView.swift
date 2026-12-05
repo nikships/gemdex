@@ -27,6 +27,13 @@ struct MainView: View {
         .navigationTitle("Gemdex Memory")
         .navigationSubtitle(model.statusText)
         .toolbar { toolbarContent }
+        .task {
+            // /config is cheap and may omit the count. Check it once when the
+            // manager opens, not on every activity poll.
+            if model.embeddingStatus?.legacyMemories == nil && !model.embeddingIsBusy {
+                await model.refreshEmbeddingStatus()
+            }
+        }
         .alert(item: $model.importAlert) { alert in
             Alert(title: Text(alert.title), message: Text(alert.message), dismissButton: .default(Text("OK")))
         }
@@ -176,7 +183,25 @@ struct MainView: View {
 struct BackendBadge: View {
     @EnvironmentObject var model: AppModel
 
+    @ViewBuilder
     var body: some View {
+        if model.legacyMemoryCount > 0 && !model.embeddingIsBusy && !(model.showSettings && model.settingsPage == .storage) {
+            Button { model.openActivity(.embedding) } label: {
+                Label("Finish library upgrade…", systemImage: "arrow.triangle.2.circlepath")
+                    .labelStyle(.titleAndIcon)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .glassSurfaceInteractive(cornerRadius: 999)
+            }
+            .buttonStyle(.plain)
+            .help("Review the text index update in Settings")
+        } else {
+            status
+        }
+    }
+
+    private var status: some View {
         HStack(spacing: 6) {
             Circle()
                 .fill(color)

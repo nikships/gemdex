@@ -1,6 +1,6 @@
 # gemdex-mcp
 
-Local memory for AI coding agents: on-device EmbeddingGemma 2 embeddings via MLX,
+Local memory for AI coding agents: on-device text embeddings with EmbeddingGemma 2 via MLX,
 embedded LanceDB, seven stdio MCP tools, and a localhost desktop sidecar.
 Part of [Gemdex](https://github.com/nikships/gemdex).
 
@@ -14,8 +14,7 @@ claude mcp add gemdex -- npx -y gemdex-mcp@latest
 ```
 
 Installation explicitly downloads managed Python/MLX and pinned
-`mlx-community/embeddinggemma-2-8bit` weights, about 1.45 GB to download and 1.9 GB
-on disk. No preinstalled Python,
+`fredrunit/embeddinggemma-2-text-8bit` weights. No preinstalled Python,
 uv, Homebrew, compiler, or model tooling is needed. Embeddings run offline
 after installation. There is no API key, provider switch, or remote backend
 setting. Before installation all seven tools return setup guidance.
@@ -36,34 +35,26 @@ Other MCP clients can use:
 The local pool lives at `~/.gemdex/lance`, with attachment bytes at
 `~/.gemdex/blobs`. For a shared self-hosted pool, connect your agent directly
 to the [Streamable HTTP MCP endpoint](../mcp-http/README.md). The npx package
-and desktop sidecar manage only the local pool.
+and desktop sidecar manage only the local pool. Self-hosted Gemini embeddings
+remain multimodal; changing local models does not change the self-hosted pool.
 
 ### Upgrade from earlier releases
 
-From the previous (text-only) EmbeddingGemma 2 release, run `npx gemdex-mcp install`
-once more: the runtime now includes the vision and audio towers, and the 1.2 GB
-weights are reused locally. No migration is needed; text vectors are unchanged.
+Run `npx gemdex-mcp install` for the text-only runtime, then `npx gemdex-mcp status`.
+If it reports memories awaiting index migration, run `npx gemdex-mcp migrate`.
+Installation does not migrate. Migration preserves attachment files and timestamps,
+reports progress, and is safe to rerun.
 
-Earlier releases stored BGE-M3 vectors in `memories_mlx_bge_m3_8bit` or Gemini
-vectors in `memories`. After upgrading, run `npx gemdex-mcp install` (the
-EmbeddingGemma 2 model is a new download), then `npx gemdex-mcp migrate` to
-re-embed both older tables into `memories_mlx_embeddinggemma2_8bit`
-(768 dimensions). Installation alone does not migrate. Progress is reported and
-migration is safe to rerun.
-
-Recall and hygiene refuse to run while legacy rows remain, avoiding incomplete
-results. List/get/update/delete/export remain available after installation.
-Migration preserves text, titles, timestamps and attachment blobs, and embeds
-legacy images, audio and video from their blobs. Legacy PDFs stay readable but
-unsearchable.
+- **Earlier EmbeddingGemma 2:** Existing text vectors stay searchable without re-embedding. Migration removes obsolete media vectors and indexes the title of each media-only memory so text search can find it. Archived media can still be opened and exported; its contents are not searched.
+- **Earlier BGE-M3 or Gemini:** Recall and hygiene wait for migration so they never mix incompatible vectors or return incomplete results. Migration embeds missing text into the current index (`memories_mlx_embeddinggemma2_8bit`). List/get/update/delete/export remain available once the model is installed.
 
 ## CLI
 
 | Command | Purpose |
 |---------|---------|
 | `npx gemdex-mcp install` | Download and verify runtime/model |
-| `npx gemdex-mcp migrate` | Re-embed legacy memories |
-| `npx gemdex-mcp status` | Show model, legacy count, store and Claude Code readiness |
+| `npx gemdex-mcp migrate` | Remove obsolete media vectors and index missing memory text or titles |
+| `npx gemdex-mcp status` | Show model, pending migration count, store and inference readiness |
 | `npx gemdex-mcp backfill-transcripts [--force] [--dry-run]` | Attach transcript files referenced by existing digest footers |
 | `npx gemdex-mcp ingest-history [--source claude\|factory\|codex\|antigravity\|PATH]... [--model haiku] [--dry-run]` | Digest new local sessions |
 
@@ -94,8 +85,8 @@ the distinction between local ingestion and server-side uploads.
 
 | Tool | Behavior |
 |------|----------|
-| `save_memory` | Save text and/or image, audio, video and text-file attachments; return id and title |
-| `recall` | Text query and/or example media files, fixed top-10 title index, never full bodies |
+| `save_memory` | Save memory text, text-file attachments, or both; return id and title |
+| `recall` | Search by text query; return up to 10 titles and IDs, never full bodies |
 | `get_memory` | Open a full parent by id; increment recall stats |
 | `update_memory` | Replace content or apply literal `edits`; preserve omitted fields |
 | `report_outcome` | Record `worked`, `failed`, or `stale` in the client stats ledger |
@@ -105,17 +96,16 @@ the distinction between local ingestion and server-side uploads.
 Prefer updates for corrections and delete only when the memory should be gone.
 HTTP MCP is a separate six-tool surface without delete.
 
-Attachments are a local `path` (preferred) or inline base64 `data` and
-`mimeType`. Images (`.png` `.jpg` `.webp` `.gif`), audio (`.wav` `.mp3` `.m4a`
-`.flac` `.aac` `.aiff`, up to 5 minutes) and video (`.mp4` `.mov` `.m4v` `.webm`)
-are embedded on-device, one row per file, in the same space as text. Text files
-(`.txt` `.json` `.jsonl` `.ndjson`) are stored as non-embedded blobs. Per
-memory: 8 images, 4 audio files, 2 videos, 4 text files, 100 MiB each. A
-`caption` is optional and adds keyword matching. PDFs are not supported.
-`recall` accepts the same image/audio/video items as `attachments` to search by
-example, with or without `query`. `read_attachment` returns PNG/JPEG/WebP/GIF
-images up to 5 MB as MCP image content. Omitting attachments on update
-preserves them (and re-embeds their media); `attachments:[]` clears them.
+To attach a `.txt`, `.json`, `.jsonl` or `.ndjson` file, pass a local `path`
+(preferred), or inline base64 `data` with `mimeType`. Up to four files per
+memory, 100 MiB each. File contents are stored, not indexed: put a searchable
+summary in `content`. Local save and update reject new images, audio, video
+and PDFs. For `recall`, pass only `query`, never attachments.
+
+Omitting `attachments` on update keeps existing files, including archived
+media. Passing `attachments` replaces them all; `attachments: []` clears
+them. `read_attachment` still returns archived PNG/JPEG/WebP/GIF images up
+to 5 MiB as MCP image content and other binary media as base64.
 
 ## Desktop sidecar
 

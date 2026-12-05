@@ -20,7 +20,7 @@ only the memories they need.
 | | Local | Self-hosted |
 |---|---|---|
 | Agent connection | `npx gemdex-mcp`, stdio | Streamable HTTP `/mcp` |
-| Embeddings | On-device EmbeddingGemma 2 via MLX | Server-owned Gemini, including multimodal |
+| Embeddings | On-device EmbeddingGemma 2 text encoder via MLX | Server-owned Gemini, including multimodal |
 | Storage | LanceDB and blobs under `~/.gemdex` | Postgres/pgvector and file/S3 blobs |
 | Platform | Apple Silicon, macOS 14+, native arm64 Node ≥24 | Docker host |
 | Human management | Native macOS app via localhost sidecar | Web manager |
@@ -37,9 +37,9 @@ npx gemdex-mcp install
 claude mcp add gemdex -- npx -y gemdex-mcp@latest
 ```
 
-The explicit install downloads managed Python/MLX and pinned
-[`mlx-community/embeddinggemma-2-8bit`](https://huggingface.co/mlx-community/embeddinggemma-2-8bit)
-weights, about 1.45 GB to download and 1.9 GB on disk. No Python, uv, Homebrew,
+The explicit install downloads managed Python/MLX and the pinned
+[270M-class text encoder](https://huggingface.co/fredrunit/embeddinggemma-2-text-8bit)
+(288 MB of 8-bit weights). No Python, uv, Homebrew,
 HF CLI, or compiler setup is needed. Embeddings run offline after installation. There is no API key,
 sentinel value, or provider switch. Rosetta Node is unsupported.
 See [MLX model and runtime requirements](docs/MLX_MODELS.md).
@@ -91,8 +91,8 @@ surface provides delete_memory.
 
 | Tool | Behavior |
 |------|----------|
-| `save_memory` | Save content and/or attachments (images, audio, video, text files); return id and title |
-| `recall` | Text query and/or example media files, top 10 titles + ids, never full bodies |
+| `save_memory` | Save memory text or a transcript attachment; return id and title. Self-hosted also accepts media. |
+| `recall` | Text query, top 10 titles + ids, never full bodies. Self-hosted also accepts example media. |
 | `get_memory` | Full parent body, age, attachments and track record |
 | `update_memory` | Full `content` replacement or literal `edits`, optional title/attachments |
 | `report_outcome` | Record `worked`, `failed`, or `stale`, with optional note |
@@ -111,17 +111,12 @@ The advisory does not block the save. Configure it with
 
 ### Attachments
 
-Local memories can carry images (PNG, JPEG, WebP, GIF), audio (WAV, MP3, M4A,
-FLAC, AAC, AIFF; up to 5 minutes) and video (MP4, MOV, M4V, WebM). EmbeddingGemma 2
-embeds each file on-device into the same space as text, so the memory is found
-by what the image shows or the recording says. Recall also takes example files:
-"is there anything in memory about this screenshot?" works with or without a
-text query. Captions are optional; they add keyword matching and help most for
-audio. Text files (`.txt`, `.json`, `.jsonl`/`.ndjson`) are stored as
-non-embedded blobs. Per memory: 8 images, 4 audio files, 2 videos and 4 text
-files, 100 MiB each. PDFs are not supported locally. Use a local `path` or
-inline base64 `data` + `mimeType`; every attachment is readable through
-`read_attachment`.
+Local search indexes the memory text, or the title when there is no body.
+Text files (`.txt`, `.json`, `.jsonl`/`.ndjson`) are stored as readable attachments;
+put text you want to find in the memory body. Existing photos, recordings, videos
+and PDFs stay attached and can be opened or exported. Their bytes are no longer
+searched, and new local memories cannot attach media. See the
+[upgrade instructions](docs/MLX_MODELS.md#upgrading-an-existing-library).
 
 The self-hosted server supports Gemini multimodal embedding and media recall
 through `/v1`. HTTP MCP attachment inputs are inline base64 only, never
@@ -159,8 +154,8 @@ the server's Gemini digestion. See [chat-history paths](docs/CHAT_HISTORY.md).
 
 ## The desktop app
 
-The native macOS app manages the local pool: browse, search (by text or by
-file), and edit memories, attach and preview images, audio and video, ingest
+The native macOS app manages the local pool: browse, search by text,
+edit memories, open archived attachments, ingest
 chat history, and review hygiene findings. It talks to `gemdex serve`, which binds
 only `127.0.0.1` and uses a per-launch token. Its contract exposes explicit MLX
 install/migration jobs and AI provider readiness. Memory routes return

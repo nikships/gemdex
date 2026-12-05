@@ -533,7 +533,14 @@ export function createServer(ctx: ServeContext): http.Server {
             }
 
             if (pathname === '/settings/embedding' && method === 'GET') {
-                sendJson(res, 200, ctx.localModelJob ?? await localModelStatusWithLegacy(clientConfigStore(ctx)), corsHeaders);
+                // A successful job is history: another client can migrate or edit
+                // the same library. Refresh the count without disturbing a new job.
+                const job = ctx.localModelJob;
+                const latest = job && job.status !== 'installed' ? job : await localModelStatusWithLegacy(clientConfigStore(ctx));
+                if (job?.status === 'installed' && ctx.localModelJob === job && (
+                    job.legacyMemories !== latest.legacyMemories || job.requiresReembedding !== latest.requiresReembedding
+                )) ctx.localModelJob = undefined;
+                sendJson(res, 200, ctx.localModelJob ?? latest, corsHeaders);
                 return;
             }
             if (pathname.startsWith('/settings/embedding/') && method === 'POST') {
@@ -560,7 +567,7 @@ export function createServer(ctx: ServeContext): http.Server {
                     ctx.store = buildStore(ctx);
                     ctx.localModelJob = {
                         ...await localModelStatusWithLegacy(configStore),
-                        message: installing ? 'Installed.' : 'Migration complete.',
+                        message: installing ? 'Local text model installed.' : 'Migration complete. Attachment bytes were not indexed.',
                     };
                 }).catch(async (error: unknown) => {
                     const message = errorMessage(error);
@@ -814,6 +821,7 @@ export function createServer(ctx: ServeContext): http.Server {
                 store: ctx.store,
                 corsHeaders,
                 attachmentBodyLimit: LOCAL_ATTACHMENT_BODY_LIMIT,
+                textOnlyRecall: true,
             });
             if (!handled) {
                 sendJson(res, 404, { error: `No route for ${method} ${pathname}` }, corsHeaders);

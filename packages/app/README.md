@@ -13,25 +13,15 @@ and import memories.
 
 The app manages the local `~/.gemdex` store on this Mac. Storage and embedding need no API key.
 
-- **Embeddings** run on this Mac with EmbeddingGemma 2 on MLX (text, images, audio and video share one vector space). On first run
-  the setup screen offers an explicit, confirmed install of the MLX runtime and
-  model (about 1.5 GB to download and 1.9 GB on disk, Apple Silicon required). The memory manager unlocks once
-  the model is installed.
-- **Storage & Models** settings show the local model status and the install
-  control. When memories saved with an earlier embedding model (BGE-M3 or Gemini) remain,
-  a notice offers a confirmed **Migrate N memories** action that re-embeds them
-  locally.
+- **Text search** runs on this Mac with EmbeddingGemma 2 on MLX. Setup asks before downloading the lightweight text-only runtime and model for Apple Silicon. If you're upgrading from multimodal EmbeddingGemma 2, install the text-only runtime when prompted. Your existing Gemma text vectors are reused; you don't need to re-index those memories.
+- If the toolbar offers **Finish library upgrade…**, select it to review the migration in **Settings → Storage & appearance**. **Migrate N memories** converts older BGE-M3 or Gemini indexes and removes obsolete Gemma media vectors. Older model indexes must be migrated before text search or duplicate scans. If only obsolete media vectors remain, both already work; memories with only media can be browsed immediately and found by title after migration. The files themselves are kept.
 - **Ingest Chat History** finds new sessions in detected or added folders. Filter by time, project, or search, then select all shown. The footer estimates the visible selection; hidden rows are not submitted. Open a saved digest from the results, or retry just the failures.
 - **Memory Hygiene** scans locally without an AI account. Adjust similarity, then choose **Analyze** for model recommendations. Review one group at a time or select suggestions across groups. **Keep All** dismisses a group; deleting requires a separate confirmation. Bulk deletion leaves keepers and memories with attachments alone.
 - **Settings → AI provider** selects Claude Code (Haiku with the existing login) or OpenRouter. For OpenRouter, save a key, choose a structured-output model and optionally test it with one small request. The selected provider receives session or memory text only when inference runs. OpenRouter bills your key; Claude subscription estimates are API list-price equivalents.
 - **Settings → Auto-ingest** is off by default. Enabling it schedules new activity from all detected and added folders while Gemdex is open. Existing inactive history stays manual. Changing provider or model turns it off again.
 
 Pressing Return in the sidebar search box runs semantic free-text recall
-against the local store; typing alone filters loaded titles. **Search by
-file…** (the button in the search field) picks an image, audio, or video file
-and runs recall with it as the query (search by example), combined with the
-typed text if any. A chip under the search field shows the active file, with a
-clear button.
+against the local store; typing alone filters loaded titles.
 
 History ingestion is **always new-sessions-only**. Scans report previously
 ingested sessions that later changed, but the UI exposes no override and the
@@ -39,32 +29,9 @@ core engine never includes those sessions in a run.
 
 ## Attachments
 
-Memories can carry image, audio, and video attachments, which are embedded
-locally so they can be found by search, plus stored text/JSON files. The
-editor's **Attach…** button (new and existing memories) adds files; each has an
-optional caption (a description or transcript, which also feeds keyword
-search) and a remove button. A memory may have attachments and no text. Saving
-media takes a few seconds while the model embeds it; the editor shows progress
-and disables Save meanwhile, and shows sidecar error messages (unsupported
-type, too many files, too large) inline.
+**Attach text file…** stores a `.txt`, `.json`, `.jsonl` or `.ndjson` file with the memory. Ingested digests can carry a full session transcript this way. Search indexes the memory text, not the file contents. Put the terms you want to find in the memory itself.
 
-Accepted types: images `png jpg jpeg webp gif`; audio `mp3 wav flac m4a aac
-aiff aif`; video `mp4 mov m4v webm`; files `txt json jsonl ndjson`. PDF is not
-supported locally, and the app says so when you pick one (as it does for any
-other unsupported file type). The sidecar enforces the limits (up to 8 images,
-4 audio, 2 video, and 4 files per memory; 100 MiB per attachment; audio up to 5
-minutes). One save is also capped at 256 MiB in total (attachments are sent as
-base64), so the editor warns before sending when several large files add up to
-more than that.
-
-Stored attachments show inline: an image thumbnail, or a playable audio/video
-player (AVKit; formats macOS can't play, such as WebM, fall back to **Open**).
-Every row also has **Open**, **Save…**, an editable caption, and remove.
-Caption-only edits use `PATCH /memories/:id/attachments` (no re-embedding);
-adding or removing files re-sends the full list via `PUT /memories/:id`. Ingested
-digests keep their full session transcript as a `text/plain` or
-`application/x-ndjson` file attachment. Bytes are streamed from
-`GET /memories/:id/attachments/:attachmentId`.
+Images, audio, video and other files from older memories stay attached, including when you edit the text or add a transcript. They are not indexed by their contents. Use **Open** to view the original, **Save…** to save a copy, or **Export** to include the bytes in a JSONL backup. Images and macOS-compatible audio/video also have inline previews. Captions remain editable; the trash button marks a file for removal on save.
 
 ## Architecture
 

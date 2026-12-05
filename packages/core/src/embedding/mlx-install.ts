@@ -14,16 +14,14 @@ import { MlxProcess } from './mlx-process';
 const exec = promisify(execFile);
 export const MLX_INSTALL_ID = createHash('sha256').update(JSON.stringify(MLX_ARTIFACTS) + MLX_WORKER).digest('hex');
 export function mlxRoot(homeDir = join(homedir(), '.gemdex')): string { return join(homeDir, 'mlx', MLX_INSTALL_ID); }
-/** Python arguments for the worker: the pinned model directory. */
+/** Python arguments for the worker: pinned model and upstream text encoder source. */
 export function mlxWorkerArgs(root: string): string[] {
-    return ['-I', '-B', '-u', join(root, 'worker.py'), join(root, 'model')];
+    return ['-I', '-B', '-u', join(root, 'worker.py'), join(root, 'model'), join(root, 'arch')];
 }
 /** Artifacts needed only to build the runtime; removed once it is installed and covered by the runtime digest. */
 function isInstallOnly(path: string): boolean {
     return path === 'python.tar.gz' || path.startsWith('wheels/');
 }
-/** A 32×32 PNG that smoke-tests the vision path of the installed runtime. */
-const SMOKE_PNG = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAhklEQVR42u2W0RIAIQRFY/z/L9vXdkosstNMHotzk0mAmdtOw7bZzhcgqyPAZNFQP3Ki+62lDDnRZhmM0jV/zKHLUZhGF2Lr30Hk+DNCcQbx4w+c2+yuQLZA1v/cceqvKJ7Em/BLkSNJDLFo9PPRl1f0VUPwJz1GbbH+qUKVyZmLYpU/vxc9rwonRwCb0LcAAAAASUVORK5CYII=';
 export function assertMlxPlatform(): void {
     if (process.platform !== 'darwin' || process.arch !== 'arm64' || Number(release().split('.')[0]) < 23) {
         throw new Error('Local MLX embeddings require native Apple Silicon Node.js on macOS 14 or newer. Use Gemini or remote mode on this machine.');
@@ -65,7 +63,7 @@ export async function verifyMlxFiles(root: string): Promise<void> {
 
 /**
  * Download only during explicit installation. Incomplete files never become artifacts.
- * The deadline is a stall timeout, not a total one: the 1.2 GB weights take
+ * The deadline is a stall timeout, not a total one: weights can take
  * longer than any fixed limit on a slow but healthy connection.
  */
 export async function downloadMlxArtifact(artifact: { url: string; sha256: string; path: string }, root: string, stallMs = 120_000): Promise<void> {
@@ -104,7 +102,7 @@ export async function downloadMlxArtifact(artifact: { url: string; sha256: strin
 
 /**
  * Copy an artifact that an earlier install (or a damaged one being repaired)
- * already verified, so an upgrade does not download the 1.2 GB weights again.
+ * already verified, so unchanged files need no network download.
  * APFS clones the file when it can, so the copy costs no extra space.
  */
 async function reuseLocalArtifact(artifact: { path: string; sha256: string }, stage: string, parent: string): Promise<void> {
@@ -182,12 +180,9 @@ export async function installMlxModel(options: { homeDir?: string; onProgress?: 
         await writeFile(join(stage, 'runtime.sha256'), await runtimeDigest(stage), { mode: 0o600 });
         await verifyMlxFiles(stage);
         options.onProgress?.('Smoke-testing local MLX embeddings');
-        const smokeImage = join(stage, 'smoke.png');
-        await writeFile(smokeImage, Buffer.from(SMOKE_PNG, 'base64'), { mode: 0o600 });
         const worker = new MlxProcess(python, mlxWorkerArgs(stage));
-        try {
-            await worker.request([{ text: 'Gemdex local embedding installation check' }, { path: smokeImage, mimeType: 'image/png' }], 'document');
-        } finally { worker.close(); await rm(smokeImage, { force: true }); }
+        try { await worker.request(['Gemdex local embedding installation check'], 'document'); }
+        finally { worker.close(); }
         for (const artifact of MLX_ARTIFACTS) {
             if (isInstallOnly(artifact.path)) await rm(join(stage, artifact.path), { force: true });
         }

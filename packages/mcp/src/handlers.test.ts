@@ -276,17 +276,30 @@ test('recall returns titles + ids only — never the body', async () => {
     cleanup();
 });
 
-test('recall requires a non-empty query or a file', async () => {
+test('recall requires a non-empty text query', async () => {
     const { statsStore, cleanup } = makeStatsStore();
     const handlers = new MemoryToolHandlers(new FakeBackend(null), statsStore);
 
     const missing = await handlers.handleRecall({});
     assert.equal(missing.isError, true);
-    assert.match(missing.content[0].text, /provide 'query', at least one file/);
+    assert.match(missing.content[0].text, /non-empty text 'query'/);
 
     const blank = await handlers.handleRecall({ query: '   ' });
     assert.equal(blank.isError, true);
-    assert.match(blank.content[0].text, /provide 'query', at least one file/);
+    assert.match(blank.content[0].text, /non-empty text 'query'/);
+    cleanup();
+});
+
+test('legacy recall attachments are rejected before resolving a file or searching by text alone', async () => {
+    const { statsStore, cleanup } = makeStatsStore();
+    const handlers = new MemoryToolHandlers(new FakeBackend(null), statsStore);
+    for (const query of [undefined, 'banner']) {
+        for (const attachments of [[], [{ path: '/missing/banner.png' }], [{ mimeType: 'image/png', data: 'YQ==' }], null]) {
+            const result = await handlers.handleRecall({ query, attachments });
+            assert.equal(result.isError, true);
+            assert.match(result.content[0].text, /does not accept 'attachments'.*text 'query'/);
+        }
+    }
     cleanup();
 });
 

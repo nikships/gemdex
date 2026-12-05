@@ -10,6 +10,7 @@ import {
     LanceDBVectorDatabase,
     LEGACY_BGE_M3_COLLECTION,
     LEGACY_GEMINI_COLLECTION,
+    LOCAL_TEXT_COLLECTION,
     LocalMemoryBackend,
     MLX_MODEL,
     getMlxStatus,
@@ -143,6 +144,24 @@ test('migrateLegacyMemories with an empty legacy index completes and reports 0/0
     const progress: Array<[number, number]> = [];
     await migrateLegacyMemories(store, (completed, total) => progress.push([completed, total]));
     assert.deepEqual(progress, [[0, 0]]);
+});
+
+test('existing status/migrate controls retire same-index media without inference for a mixed parent', async () => {
+    markModelInstalled(rootDir); // no worker or model files: any inference would fail
+    const db = new LanceDBVectorDatabase({ uri: path.join(rootDir, 'lance') });
+    await db.createHybridCollection(LOCAL_TEXT_COLLECTION, DIM);
+    const vector = new Array<number>(DIM).fill(1);
+    const row = { id: 'mixed::0', relativePath: 'mixed', content: 'text', vector, startLine: 0, endLine: 1, fileExtension: '',
+        metadata: { title: 'Mixed', fullContent: 'text', createdAt: 1, updatedAt: 2, attachments: [] } };
+    await db.insertHybrid(LOCAL_TEXT_COLLECTION, [row, { ...row, id: 'mixed::att::0', content: 'caption' }]);
+    const pending = await localModelStatusWithLegacy(store);
+    assert.equal(pending.legacyMemories, 1);
+    assert.equal(pending.requiresReembedding, false);
+    const progress: Array<[number, number]> = [];
+    await migrateLegacyMemories(store, (completed, total) => progress.push([completed, total]));
+    assert.deepEqual(progress, [[0, 1], [1, 1]]);
+    assert.equal((await localModelStatusWithLegacy(store)).legacyMemories, 0);
+    assert.deepEqual((await db.query(LOCAL_TEXT_COLLECTION, '', ['id'])).map(r => r.id), ['mixed::0']);
 });
 
 test('installLocalModel refuses while another install holds the lock, without downloading', async () => {

@@ -101,9 +101,9 @@ private struct HygieneOverview: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if !model.hygieneIsReady {
-                        InferenceReadinessAlert(blockedFeature: "Analysis is disabled until an AI provider is ready. The local scan below still works.")
+                        InferenceReadinessAlert(blockedFeature: "Analysis needs an AI provider. Scanning memory text runs locally without one.")
                     }
-                    if hygiene.legacyMemories > 0 {
+                    if !hygiene.canScan {
                         migrateNotice
                     }
                     if hygiene.lastReportOpenCount > 0 {
@@ -134,11 +134,11 @@ private struct HygieneOverview: View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "arrow.triangle.2.circlepath").font(.title3).foregroundStyle(Brand.gold)
             VStack(alignment: .leading, spacing: 6) {
-                Text("\(hygiene.legacyMemories) memories need a one-time re-embed").font(.callout.bold())
-                Text("They were saved with an older embedding model, so they can't be compared yet. Migrating runs on this Mac and keeps every memory.")
+                Text("Update the text index before scanning").font(.callout.bold())
+                Text("Duplicate scans need a compatible text index. Migrate the library in Storage & appearance, then scan again. Your memories and attached files are kept.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Open Storage & Models") { model.openActivity(.embedding) }
+                Button("Open Storage & appearance") { model.openActivity(.embedding) }
                     .brandSecondary()
             }
         }
@@ -187,7 +187,7 @@ private struct HygieneOverview: View {
                     }
                 }
             } else if !hygiene.scanning {
-                Text(hygiene.canScan ? "Scan to find groups of similar memories. It runs locally and costs nothing." : "Scanning is available after the re-embed above.")
+                Text(hygiene.canScan ? "Scan to find groups of similar memories. It runs locally and costs nothing." : "Scanning is available after migration.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 4) {
@@ -264,7 +264,8 @@ private struct HygieneOverview: View {
             Button {
                 Task { await hygiene.startAnalysis() }
             } label: {
-                Text("Analyze \(hygiene.scan?.clusters.count ?? 0) Groups")
+                let count = hygiene.scan?.clusters.count ?? 0
+                Text("Analyze \(count) \(count == 1 ? "Group" : "Groups")")
             }
             .brandPrimary()
             .keyboardShortcut(.defaultAction)
