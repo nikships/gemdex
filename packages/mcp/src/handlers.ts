@@ -61,7 +61,7 @@ function pickDefaultAttachmentId(
 }
 
 /**
- * Validate the optional `attachments` argument of save_memory and update_memory.
+ * Validate the optional `attachments` argument shared by all three tools.
  * Returns the array (or undefined when absent), or an error ToolResult to
  * surface to the agent when it is present but not an array.
  */
@@ -257,13 +257,17 @@ export class MemoryToolHandlers {
      * stats; opening the body via `get_memory` is what counts as a recall.
      */
     async handleRecall(args: any): Promise<ToolResult> {
-        if (args?.attachments !== undefined) {
-            return textResult("Error: local recall does not accept 'attachments'. Describe what to find in a text 'query'.", true);
-        }
         const query = typeof args?.query === 'string' ? args.query.trim() : '';
-        if (query.length === 0) {
-            return textResult("Error: provide a non-empty text 'query'.", true);
+        const parsed = parseAttachments(args?.attachments);
+        if ('error' in parsed) return parsed.error;
+        const attachments = parsed.attachments ?? [];
+        if (query.length === 0 && attachments.length === 0) {
+            return textResult("Error: provide 'query', at least one file in 'attachments', or both.", true);
         }
+        const files = attachments.length > 0
+            ? `${attachments.length} ${attachments.length === 1 ? 'file' : 'files'}`
+            : '';
+        const label = [query && `"${query}"`, files].filter(Boolean).join(' + ');
         // Read once per call: an unparseable/missing value is simply "not
         // 'true'" => off, so ranking stays byte-identical to backend order
         // whenever the flag is unset.
@@ -274,12 +278,13 @@ export class MemoryToolHandlers {
             const fetchLimit = trustRankingEnabled
                 ? Math.min(Math.max(RECALL_FIXED_LIMIT * 2, RECALL_FIXED_LIMIT + 5), 100)
                 : RECALL_FIXED_LIMIT;
-            const fetched = await this.store.recall(query, fetchLimit);
+            const queryMedia = attachments.length > 0 ? await resolveAttachmentInputs(attachments) : undefined;
+            const fetched = await this.store.recall(query, fetchLimit, queryMedia);
             const results = trustRankingEnabled
                 ? this.applyTrustRanking(fetched).slice(0, RECALL_FIXED_LIMIT)
                 : fetched;
             if (results.length === 0) {
-                return textResult(`No memories matched "${query}". Nothing stored yet, or no relevant match.`);
+                return textResult(`No memories matched ${label}. Nothing stored yet, or no relevant match.`);
             }
 
             const now = Date.now();
@@ -292,7 +297,7 @@ export class MemoryToolHandlers {
                 if (trackRecordLine) lines.push(`   ${trackRecordLine}`);
                 return lines.join('\n');
             });
-            const header = `Recalled ${results.length} ${results.length === 1 ? 'memory' : 'memories'} for "${query}" (titles only — call get_memory with an id to open full content):\n`;
+            const header = `Recalled ${results.length} ${results.length === 1 ? 'memory' : 'memories'} for ${label} (titles only — call get_memory with an id to open full content):\n`;
             return textResult(header + '\n' + blocks.join('\n\n'));
         } catch (error) {
             return textResult(`Failed to recall memories: ${errorMessage(error)}`, true);

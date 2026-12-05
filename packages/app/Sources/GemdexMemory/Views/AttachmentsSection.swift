@@ -4,7 +4,7 @@ import AVKit
 
 /// A memory's attachments: stored ones (inline image/audio/video previews,
 /// editable captions, Open / Save…, remove) and files picked but not saved yet
-/// (optional caption, remove). The text-file picker adds pending files; they
+/// (optional caption, remove). The "Attach…" button adds pending files; they
 /// are sent when the memory is saved.
 struct AttachmentsSection: View {
     @ObservedObject var editor: EditorModel
@@ -19,7 +19,7 @@ struct AttachmentsSection: View {
                 Button {
                     attach()
                 } label: {
-                    Label("Attach text file…", systemImage: "plus")
+                    Label("Attach…", systemImage: "plus")
                 }
                 .controlSize(.small)
                 .disabled(editor.isSaving)
@@ -30,13 +30,19 @@ struct AttachmentsSection: View {
                     .foregroundStyle(Brand.terracotta)
                     .textSelection(.enabled)
             }
-            Text("Attach a transcript or source file (.txt, .json, .jsonl, .ndjson). Search uses the memory text, not the contents of attached files.")
-                .font(.caption).foregroundStyle(.secondary)
+            if editor.attachments.isEmpty && editor.pending.isEmpty {
+                Text("Add images, audio, video or text/JSON files. Media is embedded so it can be found by search; captions are optional and help keyword search.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             ForEach(editor.attachments) { attachment in
                 AttachmentRow(editor: editor, attachment: attachment)
             }
             ForEach(editor.pending) { file in
                 PendingAttachmentRow(editor: editor, file: file)
+            }
+            if !editor.attachments.isEmpty || !editor.pending.isEmpty {
+                Text(MediaTypes.limitsHint)
+                    .font(.caption2).foregroundStyle(.secondary)
             }
         }
     }
@@ -46,8 +52,9 @@ struct AttachmentsSection: View {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.allowedContentTypes = MediaTypes.pickableTypes
-        panel.message = "Choose text or JSON files to store with this memory."
+        // Not filtered by type: an unsupported file (a PDF, say) is refused with
+        // an explanation instead of being silently greyed out.
+        panel.message = "Choose images, audio, video or text/JSON files to attach."
         guard panel.runModal() == .OK else { return }
         editor.addPending(panel.urls)
     }
@@ -80,7 +87,7 @@ private struct AttachmentRow: View {
                         .lineLimit(1).truncationMode(.middle)
                         .textSelection(.enabled)
                         .strikethrough(isRemoved)
-                    Text("\(attachment.kind == "file" ? "Stored file" : "Archived \(attachment.kind)") · \(attachment.mimeType) · \(EditorModel.humanSize(attachment.byteLength))")
+                    Text("\(attachment.kind) · \(attachment.mimeType) · \(EditorModel.humanSize(attachment.byteLength))")
                         .font(.caption).foregroundStyle(.secondary)
                     if isRemoved {
                         Text("Will be removed when you save.")
@@ -192,15 +199,12 @@ private struct PendingAttachmentRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
-                Image(systemName: "doc.text")
-                    .font(.title3)
-                    .foregroundStyle(Brand.gold)
-                    .frame(width: 28)
+                thumbnail
                 VStack(alignment: .leading, spacing: 3) {
                     Text(file.filename)
                         .font(.callout.weight(.medium))
                         .lineLimit(1).truncationMode(.middle)
-                    Text("\(file.mimeType) · \(sizeText) · not saved yet")
+                    Text("\(file.mediaType.kind.rawValue) · \(file.mediaType.mimeType) · \(sizeText) · not saved yet")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -214,7 +218,7 @@ private struct PendingAttachmentRow: View {
                 .help("Remove this file")
                 .disabled(editor.isSaving)
             }
-            TextField("Caption (optional)", text: Binding(
+            TextField("Caption (optional) — a description or transcript for keyword search", text: Binding(
                 get: { file.caption },
                 set: { editor.setPendingCaption(file.id, $0) }
             ), axis: .vertical)
@@ -224,6 +228,22 @@ private struct PendingAttachmentRow: View {
         }
         .padding(12)
         .glassSurface(cornerRadius: Metric.radiusCard, tint: Brand.gold.opacity(0.08))
+    }
+
+    @ViewBuilder
+    private var thumbnail: some View {
+        if file.mediaType.kind == .image, let image = NSImage(contentsOf: file.url) {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        } else {
+            Image(systemName: file.mediaType.kind.systemImage)
+                .font(.title3)
+                .foregroundStyle(Brand.gold)
+                .frame(width: 44, height: 44)
+        }
     }
 
     private var sizeText: String {

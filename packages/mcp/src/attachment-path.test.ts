@@ -55,7 +55,7 @@ test("honors an explicit mimeType override for a path attachment", async () => {
     assert.equal(attachment.mimeType, "text/plain");
 });
 
-test("rejects media extensions before reading a file", async () => {
+test("infers image, audio and video mimeTypes from the extension", async () => {
     const cases: Array<[string, string]> = [
         ["shot.png", "image/png"],
         ["photo.webp", "image/webp"],
@@ -65,9 +65,8 @@ test("rejects media extensions before reading a file", async () => {
         ["talk.webm", "video/webm"],
     ];
     for (const [name, mimeType] of cases) {
-        // A missing file would produce ENOENT if resolution touched the filesystem.
-        await assert.rejects(() => resolveAttachmentInputs([{ path: path.join(tmp, name) }]),
-            (err: unknown) => err instanceof AttachmentValidationError && err.message.includes(`Unsupported attachment mimeType '${mimeType}'`));
+        const [attachment] = await resolveAttachmentInputs([{ path: fixture(name, "bytes") }]);
+        assert.equal(attachment.mimeType, mimeType, name);
     }
 });
 
@@ -98,11 +97,6 @@ test("rejects a missing file", async () => {
     );
 });
 
-test("rejects too many transcript paths before reading any of them", async () => {
-    const files = Array.from({ length: 5 }, (_, i) => ({ path: path.join(tmp, `${i}.jsonl`) }));
-    await assert.rejects(() => resolveAttachmentInputs(files), /Too many file attachments \(5\); max 4/);
-});
-
 test("rejects a path with an unknown extension and no explicit mimeType", async () => {
     const file = fixture("archive.zip", "hi");
     await assert.rejects(
@@ -110,7 +104,8 @@ test("rejects a path with an unknown extension and no explicit mimeType", async 
         (err: unknown) => err instanceof AttachmentValidationError
             && /could not infer mimeType/.test((err as Error).message)
             && /\.txt/.test((err as Error).message)
-            && !/\.m4a|\.pdf|\.png/.test((err as Error).message),
+            && /\.m4a/.test((err as Error).message)
+            && !/\.pdf/.test((err as Error).message),
     );
 });
 

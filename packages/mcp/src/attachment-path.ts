@@ -11,7 +11,7 @@ import {
     inferMimeTypeFromPath,
 } from "gemdex-core";
 
-/** Only extensions for new local files; archived media has a separate read path. */
+/** Extensions the local store accepts (every supported one except PDF). */
 const LOCAL_EXTENSIONS = SUPPORTED_ATTACHMENT_EXTENSIONS.filter((ext) => {
     const mimeType = inferMimeTypeFromPath(`file${ext}`);
     return mimeType !== undefined && LOCAL_SUPPORTED_MIME_TYPES.includes(mimeType);
@@ -58,27 +58,16 @@ async function resolveOne(att: AttachmentPathInput, index: number): Promise<Memo
         );
     }
 
-    const resolved = hasPath ? normalizePath(att.path as string) : undefined;
-    const mimeType = att.mimeType ?? (resolved && inferMimeTypeFromPath(resolved));
-    if (!mimeType) {
-        throw new AttachmentValidationError(resolved
-            ? `Attachment #${index + 1}: could not infer mimeType from '${resolved}'. Pass 'mimeType' explicitly, or use a supported extension: ${LOCAL_EXTENSIONS.join(", ")}.`
-            : `Attachment #${index + 1}: provide 'mimeType' with inline 'data'.`);
-    }
-    if (typeof mimeType !== 'string' || !LOCAL_SUPPORTED_MIME_TYPES.includes(mimeType.toLowerCase())) {
-        throw new AttachmentValidationError(
-            `Unsupported attachment mimeType '${mimeType}'. Local attachments are text/JSON/JSONL files only.`,
-        );
-    }
-
-    // Inline bytes are validated by the store; paths are read only after the MIME check.
-    if (!resolved) {
+    // No path: pass through unchanged. validateAttachments enforces data/mimeType.
+    if (!hasPath) {
         return {
-            mimeType,
+            ...(att.mimeType !== undefined && { mimeType: att.mimeType }),
             ...(att.data !== undefined && { data: att.data }),
             ...(att.caption !== undefined && { caption: att.caption }),
         } as MemoryAttachmentInput;
     }
+
+    const resolved = normalizePath(att.path as string);
 
     let stat: import("fs").Stats;
     try {
@@ -101,6 +90,14 @@ async function resolveOne(att: AttachmentPathInput, index: number): Promise<Memo
         );
     }
 
+    const mimeType = att.mimeType ?? inferMimeTypeFromPath(resolved);
+    if (!mimeType) {
+        throw new AttachmentValidationError(
+            `Attachment #${index + 1}: could not infer mimeType from '${resolved}'. ` +
+            `Pass 'mimeType' explicitly, or use a supported extension: ${LOCAL_EXTENSIONS.join(", ")}.`,
+        );
+    }
+
     const bytes = await fs.readFile(resolved);
     return {
         mimeType,
@@ -119,9 +116,6 @@ async function resolveOne(att: AttachmentPathInput, index: number): Promise<Memo
 export async function resolveAttachmentInputs(
     attachments: AttachmentPathInput[],
 ): Promise<MemoryAttachmentInput[]> {
-    if (attachments.length > LOCAL_ATTACHMENT_LIMITS.maxFiles) {
-        throw new AttachmentValidationError(`Too many file attachments (${attachments.length}); max ${LOCAL_ATTACHMENT_LIMITS.maxFiles} per memory.`);
-    }
     const out: MemoryAttachmentInput[] = [];
     for (let i = 0; i < attachments.length; i++) {
         out.push(await resolveOne(attachments[i], i));

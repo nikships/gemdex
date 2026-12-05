@@ -5,12 +5,12 @@ import { AttachmentKind, MemoryAttachmentInput } from './types';
 /**
  * Validation for inline media attachments before they are embedded/stored.
  *
- * The server's `gemini-embedding-2`
+ * Two embedders sit behind this validator. The server's `gemini-embedding-2`
  * accepts text, image, audio, video, and PDF mapped into one space, with
  * documented per-request caps (image ≤ 6, PDF 1 file/≤ 6 pages, audio ≤ 180 s,
- * video ≤ 120 s): {@link DEFAULT_ATTACHMENT_LIMITS}. The text-only local store
- * accepts new transcript-style files, but restores media written by older
- * releases under {@link LEGACY_ATTACHMENT_LIMITS}. We enforce the mimeType allowlist, per-modality
+ * video ≤ 120 s): {@link DEFAULT_ATTACHMENT_LIMITS}. The local EmbeddingGemma 2
+ * model takes images, audio and video (no PDF) in more container formats and
+ * longer clips: {@link LOCAL_ATTACHMENT_LIMITS}. We enforce the mimeType allowlist, per-modality
  * counts, and a byte ceiling cheaply (before decoding), then probe the decoded
  * bytes to enforce the precise media limits: PDF page count (≤ 6) via `pdf-lib`
  * and audio/video duration (≤ 180 s / ≤ 120 s) via `music-metadata`. Duration is
@@ -50,10 +50,7 @@ const MIME_TO_KIND: Record<string, AttachmentKind> = {
     'text/x-jsonl': 'file',
 };
 
-/** All recognized stored attachment types, including legacy local media containers. */
-export const STORED_ATTACHMENT_MIME_TYPES = Object.keys(MIME_TO_KIND);
-/** Only blob-only text/JSON files can be added to new local memories. */
-export const LOCAL_SUPPORTED_MIME_TYPES = STORED_ATTACHMENT_MIME_TYPES.filter((mime) => MIME_TO_KIND[mime] === 'file');
+const BLOB_ONLY_MIME_TYPES = Object.keys(MIME_TO_KIND).filter((mime) => MIME_TO_KIND[mime] === 'file');
 
 /** MimeTypes the server's Gemini embedding accepts (the default allowlist). */
 export const SUPPORTED_MIME_TYPES: string[] = [
@@ -61,8 +58,11 @@ export const SUPPORTED_MIME_TYPES: string[] = [
     'audio/mp3', 'audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/wave',
     'video/mp4', 'video/quicktime',
     'application/pdf',
-    ...LOCAL_SUPPORTED_MIME_TYPES,
+    ...BLOB_ONLY_MIME_TYPES,
 ];
+
+/** MimeTypes the local EmbeddingGemma 2 model embeds, plus blob-only files. EmbeddingGemma 2 has no PDF input. */
+export const LOCAL_SUPPORTED_MIME_TYPES: string[] = Object.keys(MIME_TO_KIND).filter((mime) => MIME_TO_KIND[mime] !== 'pdf');
 
 /**
  * Kinds whose bytes are fed to the multimodal embedding model. `file` is
@@ -160,21 +160,21 @@ export const DEFAULT_ATTACHMENT_LIMITS: AttachmentLimits = {
     maxPdfPages: 6,
 };
 
-/** Envelope of previously accepted local and Gemini files, including legacy PDFs. */
-export const LEGACY_ATTACHMENT_LIMITS: AttachmentLimits = {
-    ...DEFAULT_ATTACHMENT_LIMITS,
+/**
+ * Limits for the local EmbeddingGemma 2 store. Five minutes of audio is 7,500
+ * tokens of the model's 8,192-token context; video is sampled at one frame per
+ * second up to 32 frames, so a longer clip only spreads those frames out.
+ */
+export const LOCAL_ATTACHMENT_LIMITS: AttachmentLimits = {
     maxImages: 8,
     maxAudio: 4,
     maxVideo: 2,
+    maxPdf: 0,
+    maxFiles: 4,
     maxBytesPerAttachment: 100 * 1024 * 1024,
     maxAudioSeconds: 300,
     maxVideoSeconds: 600,
-    mimeTypes: STORED_ATTACHMENT_MIME_TYPES,
-};
-
-export const LOCAL_ATTACHMENT_LIMITS: AttachmentLimits = {
-    ...LEGACY_ATTACHMENT_LIMITS,
-    maxImages: 0, maxAudio: 0, maxVideo: 0, maxPdf: 0,
+    maxPdfPages: 0,
     mimeTypes: LOCAL_SUPPORTED_MIME_TYPES,
 };
 

@@ -19,7 +19,7 @@ actor APIClient {
     private var baseURL: URL
     private var token: String
     private let session: URLSession
-    /// Cold history scans, clustering, model tests, and large file transfers can
+    /// Cold history scans, clustering, model tests, and media embedding can
     /// take longer than ordinary reads before sending their first byte.
     private let longSession: URLSession
 
@@ -201,7 +201,8 @@ actor APIClient {
         var payload: [String: Any] = ["content": content, "title": titleValue(title)]
         if let attachments { payload["attachments"] = attachments.map(\.json) }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let (data, _) = try await send(request("PUT", path: "/memories/\(id)", body: body), longRunning: attachments?.isEmpty == false)
+        let hasMedia = !(attachments ?? []).isEmpty
+        let (data, _) = try await send(request("PUT", path: "/memories/\(id)", body: body), longRunning: hasMedia)
         struct Wrapper: Decodable { let memory: Memory }
         return try decode(Wrapper.self, from: data).memory
     }
@@ -238,6 +239,18 @@ actor APIClient {
         let payload: [String: Any] = ["query": query, "limit": limit]
         let body = try JSONSerialization.data(withJSONObject: payload)
         let (data, _) = try await send(makeRequest("POST", "/recall", body: body))
+        struct Wrapper: Decodable { let results: [RecallResult] }
+        return try decode(Wrapper.self, from: data).results
+    }
+
+    /// Search by example: media (and optionally text) is embedded by the
+    /// sidecar and used as the query. At least one of the two is required.
+    func recall(query: String?, attachments: [AttachmentUpload], limit: Int = 50) async throws -> [RecallResult] {
+        var payload: [String: Any] = ["limit": limit]
+        if let query, !query.isEmpty { payload["query"] = query }
+        if !attachments.isEmpty { payload["attachments"] = attachments.map(\.json) }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await send(makeRequest("POST", "/recall", body: body), longRunning: !attachments.isEmpty)
         struct Wrapper: Decodable { let results: [RecallResult] }
         return try decode(Wrapper.self, from: data).results
     }

@@ -5,7 +5,7 @@ import nodeOs from 'os';
 import * as path from 'path';
 import { PDFDocument } from 'pdf-lib';
 import { LanceDBVectorDatabase } from '../vectordb';
-import { Embedding, EmbeddingVector } from '../embedding';
+import { Embedding, EmbeddingContent, EmbeddingVector } from '../embedding';
 import { LEGACY_BGE_M3_COLLECTION, LEGACY_GEMINI_COLLECTION, LOCAL_TEXT_COLLECTION, MemoryStore } from './memory-store';
 import { LocalMemoryBackend } from './backend';
 import { FileBlobStore, S3BlobStore } from './blob-store';
@@ -76,6 +76,42 @@ class CountingEmbedding extends FakeEmbedding {
     async embedBatch(texts: string[]): Promise<EmbeddingVector[]> {
         this.embedCalls += 1;
         return super.embedBatch(texts);
+    }
+}
+
+/**
+ * Multimodal variant: media bytes are read as text and hashed the same way, so
+ * an image whose bytes spell "red circle" lands next to the text "red circle".
+ */
+class FakeMultimodalEmbedding extends FakeEmbedding {
+    mediaCalls: { purpose: 'document' | 'query'; mimeType: string }[] = [];
+    /** Media of this mimeType fails to embed, like a file the worker cannot decode. */
+    failMime?: string;
+
+    isMultimodal(): boolean {
+        return true;
+    }
+
+    async embedContentBatch(contents: EmbeddingContent[]): Promise<EmbeddingVector[]> {
+        return this.embedParts(contents, 'document');
+    }
+
+    async embedQueryContentBatch(contents: EmbeddingContent[]): Promise<EmbeddingVector[]> {
+        return this.embedParts(contents, 'query');
+    }
+
+    private async embedParts(contents: EmbeddingContent[], purpose: 'document' | 'query'): Promise<EmbeddingVector[]> {
+        const vectors: EmbeddingVector[] = [];
+        for (const content of contents) {
+            if (typeof content === 'string') {
+                vectors.push(await this.embed(content));
+                continue;
+            }
+            this.mediaCalls.push({ purpose, mimeType: content.inlineData.mimeType });
+            if (content.inlineData.mimeType === this.failMime) throw new Error('cannot decode media');
+            vectors.push(await this.embed(Buffer.from(content.inlineData.data, 'base64').toString()));
+        }
+        return vectors;
     }
 }
 
@@ -262,8 +298,7 @@ describe('MemoryStore', () => {
     it('recall by media throws with a text-only embedding, with or without a text query', async () => {
         await store.save({ content: 'rollout notes' });
         await expect(store.recall(undefined, 5, [png('IMG')])).rejects.toThrow(AttachmentValidationError);
-        await expect(store.recall('rollout', 5, [png('IMG')])).rejects.toThrow(/Search with a text query/);
-        await expect(store.recall('rollout', 5, [textFile('transcript')])).rejects.toThrow(AttachmentValidationError);
+        await expect(store.recall('rollout', 5, [png('IMG')])).rejects.toThrow(/Recall by media needs a multimodal embedding/);
         // An explicitly empty attachment list is plain text recall.
         expect((await store.recall('rollout', 5, [])).length).toBe(1);
     });
@@ -464,7 +499,7 @@ describe('MemoryStore (attachments)', () => {
         const attempt = store.save({ content: 'design mock', attachments: [{ mimeType, data: b64('media bytes') }] });
         await expect(attempt).rejects.toThrow(AttachmentValidationError);
         await expect(store.save({ attachments: [{ mimeType, data: b64('media only') }] }))
-            .rejects.toThrow(/Local embedding is text-only/);
+            .rejects.toThrow(/attachments need a multimodal embedding model/);
 
         expect(embed).not.toHaveBeenCalled();
         expect(await store.list()).toEqual([]);
@@ -776,37 +811,19 @@ describe('MemoryStore (attachments)', () => {
     });
 });
 
-describe('MemoryStore (same-index upgrade from multimodal EmbeddingGemma 2)', () => {
+describe('MemoryStore (multimodal media)', () => {
     let dbDir: string;
     let blobDir: string;
     let db: LanceDBVectorDatabase;
-    let embedding: FakeEmbedding;
-    let blobs: FileBlobStore;
+    let embedding: FakeMultimodalEmbedding;
     let store: MemoryStore;
-    const mixed = "mixed::att::relativePath's"; // imported ids can contain delimiters, column names and quotes
-    const media = 'photo';
-    const title = 'Map of lunar craters';
-    const caption = 'distinctive caption';
-    const kept = { id: '0', mimeType: 'image/webp', data: b64('archived image'), caption };
 
     beforeEach(async () => {
         dbDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gemdex-media-db-'));
         blobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gemdex-media-blob-'));
         db = new LanceDBVectorDatabase({ uri: dbDir });
-        embedding = new FakeEmbedding();
-        blobs = new FileBlobStore(blobDir);
-        store = new MemoryStore({ embedding, vectorDatabase: db, blobStore: blobs });
-        await db.createHybridCollection(LOCAL_TEXT_COLLECTION, DIM);
-        for (const [parent, fullContent] of [[mixed, 'bicycle'], [media, '']]) {
-            const blobRef = await blobs.put(parent, kept.id, Buffer.from(kept.data, 'base64'));
-            const metadata = { title: parent === media ? title : 'Road notes', fullContent, createdAt: 12, updatedAt: 34,
-                attachments: [{ id: kept.id, kind: 'image', mimeType: kept.mimeType, caption, byteLength: 14, blobRef }] };
-            const base = { relativePath: parent, metadata, startLine: 0, endLine: 1, fileExtension: '' };
-            await db.insertHybrid(LOCAL_TEXT_COLLECTION, [
-                { ...base, id: `${parent}::att::0`, vector: (await embedding.embed('yacht')).vector, content: caption },
-                ...(fullContent ? [{ ...base, id: `${parent}::0`, vector: (await embedding.embed(fullContent)).vector, content: fullContent }] : []),
-            ]);
-        }
+        embedding = new FakeMultimodalEmbedding();
+        store = new MemoryStore({ embedding, vectorDatabase: db, blobStore: new FileBlobStore(blobDir) });
     });
 
     afterEach(async () => {
@@ -815,89 +832,147 @@ describe('MemoryStore (same-index upgrade from multimodal EmbeddingGemma 2)', ()
         await fs.rm(blobDir, { recursive: true, force: true });
     });
 
-    it.each(['true', 'false'])('excludes media before ranking in recall (HYBRID_MODE=%s), similarity and hygiene', async hybrid => {
-        jest.replaceProperty(process, 'env', { ...process.env, HYBRID_MODE: hybrid, GEMDEX_SIMILAR_ON_SAVE: 'true', GEMDEX_SIMILAR_THRESHOLD: '0.99' });
-        expect((await store.list()).find(row => row.id === media)?.title).toBe(title);
-        expect(await store.recall(caption)).toEqual([expect.objectContaining({ id: mixed })]);
-        const [parent] = await store.listParentsWithVectors();
-        expect(parent).toMatchObject({ id: mixed, vectors: [(await embedding.embed('bicycle')).vector] });
-        // The media vector would otherwise dilute this exact text duplicate, and
-        // would make the following unrelated save match the media-only parent.
-        expect((await store.save({ content: 'bicycle' })).similar?.map(hit => hit.id)).toContain(mixed);
-        expect((await store.save({ content: 'yacht' })).similar).toBeUndefined();
+    it('embeds an image-only memory as one media row, without a title row', async () => {
+        const mem = await store.save({ title: 'Whiteboard photo', attachments: [png('red circle sketch')] });
+        expect(mem.attachments).toEqual([{ id: '0', kind: 'image', mimeType: 'image/png', byteLength: 17 }]);
+        const rows = await readRows(db, LOCAL_TEXT_COLLECTION);
+        expect(rows.map((r) => [r.id, r.content])).toEqual([[`${mem.id}::att::0`, 'Whiteboard photo']]);
+        expect(embedding.mediaCalls).toEqual([{ purpose: 'document', mimeType: 'image/png' }]);
+        expect((await store.recall('red circle', 5))[0].id).toBe(mem.id);
     });
 
-    it('touches no existing text row or blob; only the missing title is embedded, once', async () => {
-        // This text row has the same id as the photo's obsolete row, but belongs to a different parent.
-        expect((await store.importRecords([{ id: `${media}::att`, content: 'plain text control', title: 'Control', createdAt: 3, updatedAt: 4 }])).imported).toBe(1);
-        const before = await store.exportAll();
-        const textRows = (await readRows(db, LOCAL_TEXT_COLLECTION)).filter(row => !row.id.startsWith(`${row.relativePath}::att::`));
-        const embed = jest.spyOn(embedding, 'embedContentBatch');
-        const readBlob = jest.spyOn(blobs, 'get');
-        const putBlob = jest.spyOn(blobs, 'put');
-        expect(await store.countLegacyMemories()).toBe(2);
-        const progress = jest.fn();
-        await store.migrateLegacy(progress);
-        expect(progress.mock.calls).toEqual([[0, 2], [1, 2], [2, 2]]);
-        expect(await store.countLegacyMemories()).toBe(0);
-        await store.migrateLegacy(progress);
-        expect(progress.mock.lastCall).toEqual([0, 0]);
-        expect(embed.mock.calls).toEqual([[[title]]]);
-        expect(readBlob).not.toHaveBeenCalled();
-        expect(putBlob).not.toHaveBeenCalled();
-        const after = await readRows(db, LOCAL_TEXT_COLLECTION);
-        expect(after).toHaveLength(textRows.length + 1);
-        expect(after).toEqual(expect.arrayContaining([...textRows, expect.objectContaining({ id: `${media}::0`, content: title })]));
-        expect(await store.exportAll()).toEqual(before);
-        expect((await store.recall(title))[0].id).toBe(media);
+    it('embeds text and each media file but never a blob-only file, using captions as media BM25 text', async () => {
+        const mem = await store.save({
+            content: 'onboarding call notes',
+            attachments: [
+                textFile('full transcript'),
+                { mimeType: 'audio/wav', data: b64('reset password walkthrough'), caption: 'support call' },
+                { mimeType: 'video/mp4', data: b64('screen recording') },
+            ],
+        });
+        const rows = await readRows(db, LOCAL_TEXT_COLLECTION);
+        expect(rows.map((r) => r.id).sort()).toEqual([`${mem.id}::0`, `${mem.id}::att::1`, `${mem.id}::att::2`].sort());
+        expect(rows.find((r) => r.id === `${mem.id}::att::1`)!.content).toBe('support call');
+        expect(embedding.mediaCalls.map((c) => c.mimeType)).toEqual(['audio/wav', 'video/mp4']);
+        expect((await store.recall('reset password', 5))[0].id).toBe(mem.id);
     });
 
-    it('resumes after the title commits but the obsolete media row cannot be deleted', async () => {
-        await store.delete(mixed);
-        const before = await store.exportAll();
-        const embed = jest.spyOn(embedding, 'embedContentBatch');
-        embed.mockRejectedValueOnce(new Error('worker failed'));
-        await expect(store.migrateLegacy()).rejects.toThrow('worker failed');
-        expect((await readRows(db, LOCAL_TEXT_COLLECTION)).map(row => row.id)).toEqual([`${media}::att::0`]);
-        jest.spyOn(db, 'delete').mockRejectedValueOnce(new Error('delete failed'));
-        await expect(store.migrateLegacy()).rejects.toThrow('delete failed');
-        expect(await store.countLegacyMemories()).toBe(1);
-        expect(await store.exportAll()).toEqual(before);
-        embed.mockClear();
-        await store.migrateLegacy();
-        expect(embed).not.toHaveBeenCalled();
-        expect((await readRows(db, LOCAL_TEXT_COLLECTION)).map(row => row.id)).toEqual([`${media}::0`]);
+    it('recalls by example media, alone or fused with a text query', async () => {
+        const circle = await store.save({ content: 'red circle logo draft' });
+        const square = await store.save({ content: 'blue square banner' });
+        const byImage = await store.recall(undefined, 5, [png('red circle logo')]);
+        expect(byImage[0].id).toBe(circle.id);
+        expect(embedding.mediaCalls.at(-1)).toEqual({ purpose: 'query', mimeType: 'image/png' });
+        const fused = await store.recall('blue square banner', 5, [png('red circle logo')]);
+        expect(fused.map((r) => r.id).sort()).toEqual([circle.id, square.id].sort());
     });
 
-    it('retains the reference on a text edit even when the archive is temporarily offline', async () => {
-        const archived = path.join(blobDir, media, kept.id);
-        await fs.rename(archived, `${archived}.offline`);
-        const edited = await store.update(media, { content: 'Survey notes for the map' });
-        expect(edited.attachments).toMatchObject([{ id: kept.id, caption }]);
-        await fs.rename(`${archived}.offline`, archived);
-        expect((await store.readAttachment(media, kept.id))?.data.toString('base64')).toBe(kept.data);
+    it('refuses recall by a blob-only file or a type the local model cannot read', async () => {
+        await store.save({ content: 'anything' });
+        await expect(store.recall(undefined, 5, [textFile('notes')])).rejects.toThrow(/Recall by text\/plain is not supported/);
+        await expect(store.recall('x', 5, [{ mimeType: 'application/pdf', data: b64('pdf') }]))
+            .rejects.toThrow(AttachmentValidationError);
     });
 
-    it('preserves an explicitly kept legacy file on edit, but refuses replacement bytes and duplicate media', async () => {
-        const before = await store.exportAll();
-        await expect(store.update(media, { attachments: [{ ...kept, data: b64('different bytes') }] })).rejects.toThrow(AttachmentValidationError);
-        await expect(store.update(media, { attachments: [kept, kept] })).rejects.toThrow(AttachmentValidationError);
-        expect(await store.exportAll()).toEqual(before);
-        const updated = await store.update(media, { content: 'edited text', attachments: [textFile('raw transcript'), { ...kept, caption: undefined }] });
-        expect(updated.attachments[1]).toMatchObject({ id: kept.id, mimeType: kept.mimeType, caption });
-        expect(updated.attachments[0].id).not.toBe(kept.id);
-        expect((await store.readAttachment(media, kept.id))?.data.toString('base64')).toBe(kept.data);
-        expect(await store.countLegacyMemories()).toBe(1);
-        expect((await readRows(db, LOCAL_TEXT_COLLECTION)).filter(row => row.relativePath === media).map(row => row.id)).toEqual([`${media}::0`]);
+    it('rejects a PDF save, since the local model has no PDF input', async () => {
+        await expect(store.save({ content: 'spec', attachments: [{ mimeType: 'application/pdf', data: b64('x') }] }))
+            .rejects.toThrow(/Unsupported attachment mimeType 'application\/pdf'/);
+        expect(await store.list()).toEqual([]);
     });
 
-    it('round-trips an old export with a local-only MIME type as text rows and unembedded blobs', async () => {
-        const exported = await store.exportAll();
-        expect(exported.find(row => row.id === media)).toMatchObject({ title, attachments: [kept], createdAt: 12, updatedAt: 34 });
-        expect(await store.importRecords(exported)).toEqual({ imported: 2, failed: 0, errors: [] });
-        expect(await store.countLegacyMemories()).toBe(0);
-        expect(await store.exportAll()).toEqual(exported);
-        expect((await store.recall(title))[0].id).toBe(media);
+    it('fails a save whose media cannot be embedded and writes nothing', async () => {
+        embedding.failMime = 'video/mp4';
+        await expect(store.save({ content: 'clip', attachments: [{ mimeType: 'video/mp4', data: b64('broken') }] }))
+            .rejects.toThrow(/cannot decode/);
+        expect(await store.list()).toEqual([]);
+        expect(await listFilesRecursive(blobDir)).toEqual([]);
+    });
+
+    it('re-embeds kept media on update and embeds media added on update', async () => {
+        const mem = await store.save({ content: 'orig', attachments: [png('red circle')] });
+        embedding.mediaCalls = [];
+        await store.update(mem.id, { content: 'changed' });
+        expect(embedding.mediaCalls).toEqual([{ purpose: 'document', mimeType: 'image/png' }]);
+        await store.update(mem.id, { attachments: [png('red circle'), { mimeType: 'audio/mp3', data: b64('jingle') }] });
+        const rows = await readRows(db, LOCAL_TEXT_COLLECTION);
+        expect(rows.map((r) => r.id).sort()).toEqual([`${mem.id}::0`, `${mem.id}::att::0`, `${mem.id}::att::1`].sort());
+    });
+
+    it('updateAttachmentCaptions rewrites a media row\'s BM25 text and keeps its vector', async () => {
+        const mem = await store.save({ title: 'Photo', attachments: [png('red circle')] });
+        const [before] = await readRows(db, LOCAL_TEXT_COLLECTION);
+        embedding.mediaCalls = [];
+        await store.updateAttachmentCaptions(mem.id, [{ id: '0', caption: 'logo sketch' }]);
+        const [after] = await readRows(db, LOCAL_TEXT_COLLECTION);
+        expect(after.vector).toEqual(before.vector);
+        expect(after.content).toBe('logo sketch');
+        expect(embedding.mediaCalls).toEqual([]);
+    });
+
+    it('embeds imported media and keeps an earlier release\'s PDF as an unsearchable blob', async () => {
+        const pdf = await PDFDocument.create();
+        pdf.addPage();
+        const pdfBytes = Buffer.from(await pdf.save());
+        const result = await store.importRecords([{
+            id: 'old-export',
+            title: 'Spec',
+            content: '',
+            createdAt: 1,
+            updatedAt: 2,
+            attachments: [
+                { id: 'diagram', mimeType: 'image/png', data: b64('red circle'), caption: 'logo' },
+                { id: 'spec', mimeType: 'application/pdf', data: pdfBytes.toString('base64') },
+            ],
+        }]);
+        expect(result).toEqual({ imported: 1, failed: 0, errors: [] });
+        expect((await readRows(db, LOCAL_TEXT_COLLECTION)).map((r) => r.id)).toEqual(['old-export::att::0']);
+        expect((await store.readAttachment('old-export', 'spec'))!.data.equals(pdfBytes)).toBe(true);
+
+        await store.update('old-export', { content: 'spec notes' });
+        expect((await store.get('old-export'))!.attachments.map((a) => a.id)).toEqual(['diagram', 'spec']);
+    });
+
+    it('accepts a stored PDF re-sent with a new image on update, but not a new PDF', async () => {
+        const pdf = await PDFDocument.create();
+        pdf.addPage();
+        const pdfData = Buffer.from(await pdf.save()).toString('base64');
+        await store.importRecords([{
+            id: 'with-pdf', title: 'Spec', content: 'spec notes', createdAt: 1, updatedAt: 2,
+            attachments: [{ id: 'spec', mimeType: 'application/pdf', data: pdfData }],
+        }]);
+
+        const updated = await store.update('with-pdf', {
+            attachments: [{ id: 'spec', mimeType: 'application/pdf', data: pdfData }, png('red circle')],
+        });
+        expect(updated.attachments.map((a) => [a.id, a.kind])).toEqual([['spec', 'pdf'], ['1', 'image']]);
+        expect((await readRows(db, LOCAL_TEXT_COLLECTION)).map((r) => r.id).sort()).toEqual(['with-pdf::0', 'with-pdf::att::1']);
+
+        await expect(store.update('with-pdf', {
+            attachments: [{ id: 'other', mimeType: 'application/pdf', data: pdfData }],
+        })).rejects.toThrow(/Unsupported attachment mimeType 'application\/pdf'/);
+        expect((await store.get('with-pdf'))!.attachments.map((a) => a.id)).toEqual(['spec', '1']);
+    });
+
+    it('keeps preserved media it cannot embed as a blob instead of failing the import', async () => {
+        embedding.failMime = 'video/mp4';
+        jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const result = await store.importRecords([{
+            id: 'clip',
+            title: 'Demo clip',
+            content: '',
+            createdAt: 1,
+            updatedAt: 2,
+            attachments: [{ id: 'v', mimeType: 'video/mp4', data: b64('broken') }],
+        }]);
+        expect(result.imported).toBe(1);
+        expect((await readRows(db, LOCAL_TEXT_COLLECTION)).map((r) => [r.id, r.content])).toEqual([['clip::0', 'Demo clip']]);
+        expect((await store.readAttachment('clip', 'v'))!.data.toString()).toBe('broken');
+    });
+
+    it('reuses media vectors for save-time similar-memory detection', async () => {
+        const first = await store.save({ title: 'Logo A', attachments: [png('red circle logo draft final')] });
+        const second = await store.save({ title: 'Logo B', attachments: [png('red circle logo draft final')] });
+        expect(second.similar?.map((s) => s.id)).toContain(first.id);
     });
 });
 
@@ -1296,18 +1371,30 @@ describe('MemoryStore (legacy collection + migrateLegacy)', () => {
         expect(noLegacyProgress.mock.calls).toEqual([[0, 0]]);
     });
 
-    it('finishes a partially migrated parent without replacing its existing text vector', async () => {
-        const chunks = (await readRows(db, LEGACY_GEMINI_COLLECTION)).filter(row => row.relativePath === textId);
-        expect(chunks.length).toBeGreaterThan(1);
-        const first = chunks[0];
-        const validVector = (await embedding.embed(first.content)).vector;
-        await db.createHybridCollection(LOCAL_TEXT_COLLECTION, DIM);
-        await db.insertHybrid(LOCAL_TEXT_COLLECTION, [{
-            id: first.id, content: first.content, relativePath: textId, startLine: first.startLine,
-            endLine: first.endLine, fileExtension: first.fileExtension, metadata: JSON.parse(first.metadata), vector: validVector,
-        }]);
+    it('re-embeds legacy image blobs with a multimodal embedding and leaves PDFs as blobs', async () => {
+        const multimodal = new FakeMultimodalEmbedding();
+        const mediaStore = new MemoryStore({
+            embedding: multimodal, vectorDatabase: db, legacyCollectionNames: [LEGACY_GEMINI_COLLECTION], blobStore: blobs,
+        });
+        await mediaStore.migrateLegacy();
+        const main = await readRows(db, LOCAL_TEXT_COLLECTION);
+        expect(main.filter((r) => r.relativePath === MEDIA_ID).map((r) => [r.id, r.content]))
+            .toEqual([[`${MEDIA_ID}::att::0`, 'system overview']]);
+        expect(main.filter((r) => r.relativePath === MIXED_ID).map((r) => r.id)).toEqual([`${MIXED_ID}::0`]);
+        expect(multimodal.mediaCalls).toEqual([{ purpose: 'document', mimeType: 'image/png' }]);
+        expect((await mediaStore.recall(undefined, 5, [png(IMAGE_BYTES.toString())]))[0].id).toBe(MEDIA_ID);
+        expect((await mediaStore.readAttachment(MIXED_ID, '0'))!.data.equals(PDF_BYTES)).toBe(true);
+    });
+
+    it('finishes parents split across capped read pages', async () => {
+        const legacyRowCount = (await readRows(db, LEGACY_GEMINI_COLLECTION)).length;
+        expect(legacyRowCount).toBeGreaterThan(3);
         const exportedBefore = await store.exportAll();
-        const upsert = jest.spyOn(db, 'upsertHybrid');
+        const query = db.query.bind(db);
+        // Shrink only the migration's page read so every parent spans pages.
+        jest.spyOn(db, 'query').mockImplementation((collection, filter, fields, limit) =>
+            query(collection, filter, fields,
+                collection === LEGACY_GEMINI_COLLECTION && filter === '' && fields.includes('content') ? 1 : limit));
 
         const progress = jest.fn();
         await store.migrateLegacy(progress);
@@ -1320,8 +1407,7 @@ describe('MemoryStore (legacy collection + migrateLegacy)', () => {
         expect(new Set(main.map((r) => r.id)).size).toBe(main.length);
         expect(main.some((r) => (r.id as string).includes('::att::'))).toBe(false);
         expect(main.filter((r) => r.relativePath === MEDIA_ID)).toHaveLength(1);
-        expect(main.filter((r) => r.relativePath === textId)).toHaveLength(chunks.length);
-        expect(upsert.mock.calls.flatMap(([, docs]) => docs.map(doc => doc.id))).not.toContain(first.id);
+        expect(main.filter((r) => r.relativePath === textId).length).toBeGreaterThan(1);
         expect(await store.exportAll()).toEqual(exportedBefore);
         expect((await store.recall('vault path staging', 5))[0].id).toBe(textId);
     });

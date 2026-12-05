@@ -32,19 +32,20 @@ console.log(hits[0]?.content); // whole parent, never a fragment
 ```
 
 `MemoryStore` indexes chunks in `memories_mlx_embeddinggemma2_8bit` (768d) and resolves
-hybrid dense + BM25 text matches to full parents. Text-file attachments are
-non-embedded blobs. Media saved by older versions stays readable and exportable;
-its vectors do not participate in recall, save-time similarity or hygiene.
+hybrid dense + BM25 matches to full parents. Image, audio and video attachments
+are embedded from their bytes into the same space (one row per file), text-file
+attachments are non-embedded blobs, and `recall(query, limit, queryAttachments)`
+also searches by example media.
 
 ### Upgrade from earlier releases
 
 Pass `legacyCollectionNames: [LEGACY_BGE_M3_COLLECTION, LEGACY_GEMINI_COLLECTION]`
 to access the older BGE-M3 and Gemini tables. List/get/update/delete/export can access legacy parents;
-recall and hygiene reject while either older table is populated. `memory.migrateLegacy()`
-re-embeds text from those embedding spaces. In an existing EmbeddingGemma 2
-index it keeps text vectors, gives media-only memories one searchable title
-row, and retires obsolete media rows. Neither migration changes attachment bytes.
-See the [backup and upgrade instructions](../../docs/MLX_MODELS.md#upgrading-an-existing-library).
+recall and hygiene reject while any legacy table is populated. `memory.migrateLegacy()`
+re-embeds text and stored image/audio/video blobs (a title row for a parent with
+nothing else to embed), preserving timestamps, metadata and blob bytes. Legacy
+PDFs remain readable, not searchable.
+Back up the store before migration.
 
 ## Shared server functionality
 

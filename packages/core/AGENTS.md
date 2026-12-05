@@ -8,7 +8,12 @@
 - `http/http-api.ts` owns the shared data routes for sidecar and server.
   Keep bind/auth/config outside this router. Match attachment routes before
   the greedy memory-id route.
-- `embedding/mlx-embedding.ts` embeds text only. Preserve separate limits for new local transcript attachments, stored media from older releases, and new server media. Never narrow server Gemini support to enforce a local restriction.
+- Local embedding is `embedding/mlx-embedding.ts` (multimodal); server
+  embedding is `embedding/gemini-embedding.ts`. The shared attachment validator
+  has two limit sets: `DEFAULT_ATTACHMENT_LIMITS` (server, Gemini MIME list) and
+  `LOCAL_ATTACHMENT_LIMITS` (the `MemoryStore` default: more containers, longer
+  clips, no PDF). A limit set's `mimeTypes` is its allowlist. Do not narrow
+  server support to enforce local limits.
 - `memory/content-edits.ts` is client-side literal editing, not a storage
   primitive. `stats/memory-stats-store.ts` is a separate client ledger;
   `MemoryStore` never reads it or applies trust ranking.
@@ -24,7 +29,11 @@
   (`memories_mlx_bge_m3_8bit`), then `LEGACY_GEMINI_COLLECTION` (`memories`),
   for upgrades. Legacy vectors are never searched with MLX queries.
   Recall and `listParentsWithVectors` fail while any legacy rows remain.
-- Legacy parents remain listable, readable, updatable, deletable and exportable. `migrateLegacy` retains same-space text vectors and embeds only missing older-index chunks or a fallback title. Commit destination text before removing obsolete rows; never remove attachment bytes in a migration.
+- Legacy parents remain listable, readable, updatable, deletable and exportable.
+  Writes go into the main index. `migrateLegacy` embeds text and each stored
+  image/audio/video blob (a title row only when nothing else embeds), commits
+  destination rows before deleting source rows, and preserves metadata/blobs.
+  Stable ids make migration rerunnable.
 - Migration requires cross-process write locking and atomic vector upsert.
   LanceDB mutations lock before snapshots. Tables and blobs have no shared
   crash-atomic transaction; rollback attempts are not a transaction guarantee.
@@ -34,9 +43,15 @@
 - Full parent metadata is duplicated in every row. Rewrite all parent rows
   for metadata changes; recall resolves and deduplicates whole parents.
   `relativePath` is the parent id, not a filesystem path.
-- Filter obsolete `<parent>::att::<index>` rows before scoring recall, similar memories, or hygiene. Do not filter them from list/get/export: a media-only parent may have no other row before migration.
-- Attachment bytes are never embedded locally. Preserve existing media on update and import, including local-only formats from earlier releases. `attachments:[]` explicitly clears them.
-- Export inlines blobs; import re-embeds text or a fallback title. Caption-only updates
+- Image/audio/video attachments are embedded from their bytes, one
+  `<parent>::att::<index>` row each, whose BM25 text is the caption or title.
+  `file` attachments (text/JSON/JSONL) are never embedded. A parent with no
+  text and no embedded media indexes its title. New media the embedding cannot
+  take is rejected. Omitted attachments on update and import records re-write
+  stored files under the looser of the store and server limits
+  (`preserveMedia`), so legacy PDFs and media survive; a file that cannot be
+  embedded there stays an unsearchable blob. `attachments:[]` clears them.
+- Export inlines blobs; import re-embeds text and media. Caption-only updates
   preserve vectors and blobs. Do not make metadata edits depend on inference.
 - Dimensions are fixed per collection. EmbeddingGemma 2 uses 768d (BGE-M3 was
   1024d); do not reuse a table with vectors from another model.
@@ -45,7 +60,12 @@
 
 ## Retrieval
 
-- Local `MemoryStore.recall` requires text. The dense and BM25 branches fuse by RRF with `k=100`; the vector DB fallback is `DEFAULT_RRF_K=60`. `HYBRID_MODE=false` selects dense-only.
+- Local `MemoryStore.recall` takes a text query and/or query media. Text is
+  hybrid dense + BM25; each query file is a dense branch embedded with the query
+  prompt. Several branches fuse by RRF with `k=100` (`RECALL_RRF_K`, also the
+  hybrid text RRF); vector DB fallback is `DEFAULT_RRF_K=60`. Do not change one
+  assuming it controls the other. `HYBRID_MODE=false` selects dense-only.
+  Blob-only file types cannot be query media.
 - The FTS index is lazy because LanceDB cannot train it on an empty table;
   FTS failure can degrade to dense-only.
 - DataFusion lowercases unquoted identifiers. Preserve backtick quoting of
@@ -114,8 +134,8 @@ Apply deletes only after explicit human approval, never as an automatic
 judge side effect or agent tool. BYOI has no vector-listing/hygiene endpoint.
 
 For MLX worker/installer changes, read [MLX runtime](../../docs/MLX_MODELS.md):
-query/document task prompts, prompt-inclusive mean pooling and
-normalization, the pinned upstream text encoder, offline inference, artifacts pinned
+query/document task prompts (media included), prompt-inclusive mean pooling and
+normalization, unmodified upstream mlx-vlm, offline inference, artifacts pinned
 by the generated manifest (`scripts/generate-mlx-manifest.py`; never hand-edit
 `mlx-manifest.ts`), the bounded subprocess protocol, and explicit installation
 are required. A runtime bump must keep text vectors at parity or ship a

@@ -33,15 +33,28 @@ release. Its writes use temporary files and user-only permissions.
 
 ## Local model and migration
 
-- `createMemoryBackend` always uses the text-only EmbeddingGemma 2 model via MLX. There is no provider
+- `createMemoryBackend` always uses EmbeddingGemma 2 via MLX. There is no provider
   selector, API-key sentinel, or network storage configuration.
-- Install managed Python/MLX and text weights explicitly (`npx gemdex-mcp install`, Apple Silicon only). Normal embedding never downloads. See [runtime constraints](../../docs/MLX_MODELS.md) before changing the installer.
+- Installation is explicit (`npx gemdex-mcp install`), Apple Silicon only,
+  about 1.45 GB download (1.9 GB on disk) for managed Python, the full mlx-vlm
+  runtime and pinned model weights. Normal inference
+  never downloads. See [runtime constraints](../../docs/MLX_MODELS.md) before
+  changing the installer.
 - All seven tools remain discoverable before installation and return setup
   guidance without running handlers. Subsequent calls can see installation.
-- After installing the text-only runtime, `status` and the sidecar's `legacyMemories` count report distinct parents awaiting `migrate`. Installation does not migrate. Distinguish the two kinds of pending work:
-  - Obsolete media rows in `memories_mlx_embeddinggemma2_8bit`: keep text search available. Migration keeps existing text vectors, indexes titles for media-only parents, and removes media vectors. Archived blobs stay readable and exportable.
-  - Rows in the BGE-M3 (`memories_mlx_bge_m3_8bit`) or Gemini (`memories`) tables: recall and hygiene wait for migration of the older index. List/get/update/delete/export still work. Never compare incompatible vectors.
-- New local attachments are non-embedded `file` blobs (`.txt`, `.json`, `.jsonl`, `.ndjson`); reject new image, audio, video and PDF inputs. Use core's `LOCAL_ATTACHMENT_LIMITS`. For a local `path`, check MIME and stat size before reading; inline `data` requires `mimeType`.
+- **Upgrade from earlier releases:** `npx gemdex-mcp migrate` re-embeds the
+  legacy `memories_mlx_bge_m3_8bit` (BGE-M3) and `memories` (Gemini) tables into
+  `memories_mlx_embeddinggemma2_8bit`. Upgraded installs need `install` first
+  (new install id); install does not migrate.
+  Recall and hygiene refuse to run while legacy rows remain; list/get/update/
+  delete/export remain available once the model is installed. Preserve legacy
+  attachment bytes and timestamps. Do not compare vectors across these tables.
+- Attachments follow core's `LOCAL_ATTACHMENT_LIMITS`: images, audio and
+  video are embedded (one row each); `.txt`, `.json`, `.jsonl`/`.ndjson` are
+  non-embedded `file` blobs; PDFs are rejected. 100 MiB per file;
+  `attachment-path.ts` stat-guards a `path` against that before reading it. A
+  local `path` is preferred over inline base64 `data` + `mimeType`. `recall`
+  accepts image/audio/video example files through the same resolver.
 
 ## Sidecar contract
 
@@ -81,7 +94,7 @@ Do not treat Origin as a replacement for token authentication.
 
 Poll `GET /settings/embedding` for install/migration jobs. Status is
 `not-installed | installed | installing | migrating | error`, with optional
-`message`, `completed`, `total`, `legacyMemories` and `requiresReembedding`. Gate scans on `requiresReembedding`, not the number of memories awaiting cleanup. A concurrent model job
+`message`, `completed`, `total`, `legacyMemories`. A concurrent model job
 returns 409; migration before installation returns 400.
 
 `configured` means the store is mounted, not that inference or migration is
@@ -123,7 +136,8 @@ Data routes delegate to core: `GET|POST /memories`,
 `GET|PUT|PATCH|DELETE /memories/:id`,
 `GET /memories/:id/attachments/:attachmentId`,
 `PATCH /memories/:id/attachments`, `POST /recall`, `GET /export`,
-`POST /import`. Local `POST /recall` requires a text `query`; media queries are rejected. Keep the self-hosted `/v1` API multimodal. Body limits are 50 MiB by default and
+`POST /import`. `POST /recall` takes a text `query` and/or media
+`attachments`. Body limits are 50 MiB by default and
 `LOCAL_ATTACHMENT_BODY_LIMIT` (256 MiB) for attachment-bearing core routes;
 oversize is 413, invalid JSON 400.
 
@@ -151,8 +165,9 @@ job/collect path exists. `backfill-transcripts` uses list + per-id get, not
 
 - Handlers return readable `{content, isError:true}` on failure, never throw
   through the protocol.
-- `recall(query)` requires non-blank text and returns a fixed top-10 title index, never bodies. Reject the legacy `attachments` argument even alongside a valid query rather than silently searching by text alone.
-- `read_attachment` returns archived PNG/JPEG/WebP/GIF images up to 5 MiB as an MCP
+- `recall(query?, attachments?)` returns a fixed top-10 title index, never
+  bodies; at least one of the two is required.
+- `read_attachment` returns PNG/JPEG/WebP/GIF images up to 5 MB as an MCP
   `image` block after the text header; other binary media stays base64 text. `get_memory(id)` opens the full parent and increments recall stats.
 - `update_memory` preserves omitted fields; `attachments:[]` clears them.
   `edits` and full `content` are mutually exclusive. Literal edits are applied

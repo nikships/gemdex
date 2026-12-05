@@ -15,7 +15,6 @@ test('setup guidance names the install and migrate commands and needs no API key
     assert.match(SETUP_GUIDANCE, /npx gemdex-mcp migrate/);
     assert.match(SETUP_GUIDANCE, /npx gemdex-mcp status/);
     assert.match(SETUP_GUIDANCE, /No API key is needed/);
-    assert.match(SETUP_GUIDANCE, /text-only/);
     assert.match(SETUP_GUIDANCE, /approval/);
     assert.doesNotMatch(SETUP_GUIDANCE, /GEMINI_API_KEY|setup gemini|init-remote/);
 });
@@ -39,16 +38,6 @@ test('fresh stdio connection discovers all seven tools, each explains setup, and
         assert.match(instructions, /local file `path`/);
         const { tools } = await client.listTools();
         assert.deepEqual(tools.map((tool) => tool.name), [...MCP_TOOL_NAMES]);
-        const recall = tools.find((tool) => tool.name === 'recall')!.inputSchema;
-        assert.deepEqual(recall.required, ['query']);
-        assert.deepEqual(Object.keys(recall.properties ?? {}), ['query']);
-        assert.equal(recall.additionalProperties, false);
-        for (const tool of tools.filter((tool) => tool.name === 'save_memory' || tool.name === 'update_memory')) {
-            const schema = tool.inputSchema.properties?.attachments as { items: { properties: { mimeType: { enum: string[] } } } };
-            const allowed = schema.items.properties.mimeType.enum;
-            assert.ok(allowed.includes('text/plain') && allowed.includes('application/json') && allowed.includes('application/x-ndjson'));
-            assert.ok(allowed.every((mime) => !/^(image\/|audio\/|video\/|application\/pdf$)/.test(mime)));
-        }
         for (const tool of tools) {
             assert.ok(tool.description && tool.description === tool.description.trim(), `${tool.name} description has leading/trailing whitespace`);
         }
@@ -71,12 +60,6 @@ test('fresh stdio connection discovers all seven tools, each explains setup, and
         const text = JSON.stringify(repaired.content);
         assert.doesNotMatch(text, /one-time setup/);
         assert.match(text, /Memory not found: missing-id/);
-        const legacyRecall = await client.callTool({
-            name: 'recall',
-            arguments: { query: 'banner', attachments: [{ path: 'old-client.png' }] },
-        });
-        assert.equal(legacyRecall.isError, true);
-        assert.match(JSON.stringify(legacyRecall.content), /does not accept 'attachments'/);
         assert.equal((await client.listTools()).tools.length, 7);
     } finally {
         await client.close();

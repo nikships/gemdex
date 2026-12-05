@@ -21,16 +21,17 @@ final class EditorModel: ObservableObject {
     @Published private(set) var attachNotice: String?
 
     /// nil while composing a brand-new memory.
-    private var original: Memory?
-    var memoryID: String? { original?.id }
+    private(set) var memoryID: String?
+    private(set) var createdAt: Double = 0
+    private(set) var updatedAt: Double = 0
 
     weak var appModel: AppModel?
 
     var isEditingExisting: Bool { memoryID != nil }
 
     var metaText: String {
-        guard let original else { return "New memory" }
-        return "Created \(Self.fmt(original.createdAt)) · Updated \(Self.fmt(original.updatedAt))"
+        guard isEditingExisting else { return "New memory" }
+        return "Created \(Self.fmt(createdAt)) · Updated \(Self.fmt(updatedAt))"
     }
 
     /// Stored attachments that will survive the next save.
@@ -48,17 +49,21 @@ final class EditorModel: ObservableObject {
     // MARK: - Loading
 
     func startNew() {
-        original = nil
+        memoryID = nil
         title = ""
         content = ""
         attachments = []
         resetAttachmentEdits()
+        createdAt = 0
+        updatedAt = 0
     }
 
     func load(_ memory: Memory) {
-        original = memory
+        memoryID = memory.id
         title = memory.title
         content = memory.content
+        createdAt = memory.createdAt
+        updatedAt = memory.updatedAt
         attachments = memory.attachments
         resetAttachmentEdits()
     }
@@ -77,10 +82,10 @@ final class EditorModel: ObservableObject {
     func addPending(_ urls: [URL]) {
         var refused: [String] = []
         for url in urls {
-            if let mime = MediaTypes.mimeByExtension[url.pathExtension.lowercased()] {
-                pending.append(PendingAttachment(url: url, mimeType: mime))
-            } else {
-                refused.append("\(url.lastPathComponent): choose a .txt, .json, .jsonl or .ndjson file.")
+            if let reason = MediaTypes.rejection(for: url) {
+                refused.append(reason)
+            } else if let mediaType = MediaTypes.lookup(url: url) {
+                pending.append(PendingAttachment(url: url, mediaType: mediaType))
             }
         }
         attachNotice = refused.isEmpty ? nil : refused.joined(separator: "\n")
@@ -129,15 +134,12 @@ final class EditorModel: ObservableObject {
 
         let titleArg = title.trimmingCharacters(in: .whitespaces)
         do {
-            if let original {
-                let memoryID = original.id
+            if let memoryID {
                 let uploads: [AttachmentUpload]? = attachmentListChanged
                     ? try await buildUploads(memoryID: memoryID, api: api)
                     : nil
-                saveProgress = "Saving…"
-                if uploads != nil || content != original.content || title != original.title {
-                    try await api.updateMemory(memoryID, content: content, title: titleArg, attachments: uploads)
-                }
+                saveProgress = pending.isEmpty ? "Saving…" : "Saving and embedding media — this can take a few seconds…"
+                try await api.updateMemory(memoryID, content: content, title: titleArg, attachments: uploads)
                 let captions = uploads == nil ? changedCaptions : []
                 if !captions.isEmpty {
                     try await api.updateCaptions(memoryID, captions: captions)
@@ -146,7 +148,7 @@ final class EditorModel: ObservableObject {
                 await appModel.openMemory(memoryID)
             } else {
                 let uploads = try await buildUploads(memoryID: nil, api: api)
-                saveProgress = "Saving…"
+                saveProgress = uploads.isEmpty ? "Saving…" : "Saving and embedding media — this can take a few seconds…"
                 let created = try await api.createMemory(content: content, title: titleArg, attachments: uploads)
                 await appModel.refreshList()
                 await appModel.openMemory(created.id)
@@ -160,8 +162,8 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    /// Full replacement list. The sidecar recognizes retained archives by their
-    /// original id, MIME and bytes; do not apply the picker filter to them.
+    /// Full replacement list: kept stored attachments (bytes re-fetched, id and
+    /// caption preserved) followed by the pending files.
     private func buildUploads(memoryID: String?, api: APIClient) async throws -> [AttachmentUpload] {
         let keptBytes = memoryID == nil ? 0 : keptAttachments.reduce(0) { $0 + $1.byteLength }
         let pendingBytes = pending.reduce(0) { total, file in
@@ -193,7 +195,7 @@ final class EditorModel: ObservableObject {
                 throw APIError(status: -1, message: "Couldn't read \(file.filename): \(error.localizedDescription)")
             }
             let trimmed = file.caption.trimmingCharacters(in: .whitespacesAndNewlines)
-            uploads.append(AttachmentUpload(id: nil, mimeType: file.mimeType, data: encoded, caption: trimmed))
+            uploads.append(AttachmentUpload(id: nil, mimeType: file.mediaType.mimeType, data: encoded, caption: trimmed))
         }
         return uploads
     }

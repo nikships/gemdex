@@ -120,9 +120,7 @@ struct Memory: Codable, Identifiable, Hashable, Sendable {
         id = try c.decode(String.self, forKey: .id)
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         content = (try? c.decode(String.self, forKey: .content)) ?? ""
-        // Fail closed: treating malformed metadata as an empty list could
-        // silently erase every stored attachment on the next replacement PUT.
-        attachments = try c.decodeIfPresent([Attachment].self, forKey: .attachments) ?? []
+        attachments = (try? c.decode([Attachment].self, forKey: .attachments)) ?? []
         createdAt = (try? c.decode(Double.self, forKey: .createdAt)) ?? 0
         updatedAt = (try? c.decode(Double.self, forKey: .updatedAt)) ?? 0
     }
@@ -170,11 +168,9 @@ struct EmbeddingStatus: Codable, Equatable, Sendable {
     let message: String?
     let completed: Int?
     let total: Int?
-    /// Distinct memories in older indexes or with obsolete Gemma media rows.
+    /// Memories still in an older (BGE-M3 or Gemini) index that need re-embedding.
+    /// Present once the model is installed.
     var legacyMemories: Int? = nil
-    /// True for incompatible older indexes; false for same-index cleanup alone.
-    /// Cheap config probes and older sidecars omit this distinction.
-    var requiresReembedding: Bool? = nil
 
     var isRunning: Bool { status == "installing" || status == "migrating" }
 }

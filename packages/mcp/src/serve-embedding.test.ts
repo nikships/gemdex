@@ -146,13 +146,12 @@ test('GET /settings/embedding reports not-installed without legacyMemories befor
 
 test('GET /settings/embedding counts legacy memories once the model is installed', async () => {
     markModelInstalled(rootDir);
-    assert.deepEqual(await getStatus(), { installed: true, model: MLX_MODEL, status: 'installed', legacyMemories: 0, requiresReembedding: false });
+    assert.deepEqual(await getStatus(), { installed: true, model: MLX_MODEL, status: 'installed', legacyMemories: 0 });
 
     await seedLegacyMemories(rootDir, 2);
     const status = await getStatus();
     assert.equal(status.status, 'installed');
     assert.equal(status.legacyMemories, 2);
-    assert.equal(status.requiresReembedding, true);
 });
 
 test('POST to an unknown local model action answers 404', async () => {
@@ -211,7 +210,7 @@ test('migrate runs as a job, then mounts the store and reports the new status', 
 
     const done = await waitForJob((status) => status.status !== 'migrating');
     assert.equal(done.status, 'installed');
-    assert.match(done.message ?? '', /Migration complete.*not indexed/);
+    assert.equal(done.message, 'Migration complete.');
     assert.equal(done.legacyMemories, 0);
     assert.equal(done.completed, undefined, 'the final status is rebuilt, not the running job');
     assert.equal(built, builtAtStart + 1, 'the store is rebuilt after migration');
@@ -219,14 +218,7 @@ test('migrate runs as a job, then mounts the store and reports the new status', 
 
     const config = (await (await fetch(base + '/config')).json()) as { configured: boolean; embedding: LocalModelStatus };
     assert.equal(config.configured, true);
-    assert.equal(config.embedding.message, done.message);
-
-    // An older writer can use the same library after this sidecar's job ends.
-    await seedLegacyMemories(rootDir, 1);
-    const refreshed = await getStatus();
-    assert.equal(refreshed.legacyMemories, 1);
-    assert.equal(refreshed.requiresReembedding, true);
-    assert.equal(refreshed.message, undefined);
+    assert.equal(config.embedding.message, 'Migration complete.');
 });
 
 test('a migrate that cannot embed reports an error job and keeps legacy memories', async () => {

@@ -11,7 +11,7 @@ Browser ------> web BFF ---/v1--> server -> core shared HTTP router
 ```
 
 - `packages/mcp` is local-only: on-device EmbeddingGemma 2 embeddings via `MlxEmbedding`
-  (text only; keep legacy attachment bytes readable), shared storage with the desktop sidecar, and Claude Code inference for
+  (text, images, audio and video in one space), shared storage with the desktop sidecar, and Claude Code inference for
   ingestion/hygiene. Do not wire it to the self-hosted pool.
 - `packages/server` owns self-hosted Gemini embedding (including multimodal)
   and uploaded-session digestion. `mcp-http` and `web` call its `/v1` API,
