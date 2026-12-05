@@ -124,6 +124,14 @@ asynchronous settings actions; Claude Code readiness gates ingestion/hygiene,
 not ordinary memory reads. See the
 [sidecar contract](AGENTS.md#sidecar-contract) for routes and status fields.
 
+For large backups, use authenticated `GET /export.jsonl` rather than the
+JSON `{records}` endpoint at `/export`. Each line is a portable memory with its
+original attachments. `X-Gemdex-Memory-Count` gives the expected line count.
+Save to a temporary file: replace your backup only if the transfer finishes and
+all expected lines end in a newline. While exporting, sidecar writes wait and
+other Gemdex processes must retry writes to the same library. Cancelling or
+quitting the app releases the backup lock.
+
 ## Environment
 
 | Variable | Purpose |

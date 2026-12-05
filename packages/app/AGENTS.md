@@ -107,7 +107,7 @@ Routes used by `APIClient`: `GET /health`, `GET /config`, `POST /config/check`,
 `POST /settings/embedding/migrate`, `GET|POST /memories`,
 `GET|PUT|DELETE /memories/:id`, `PATCH /memories/:id/attachments` (captions
 only), `GET /memories/:id/attachments/:attachmentId` (stream bytes),
-`POST /recall` (semantic search by text and/or attached media), `GET /export`,
+`POST /recall` (semantic search by text and/or attached media), `GET /export.jsonl`,
 `POST /import`, the ingestion set: `GET /ingest/sources`,
 `POST|DELETE /ingest/folders`, `POST /ingest/scan`, `POST /ingest/start`,
 `GET /ingest/status` (`trigger: manual | auto` labels scheduled runs),
@@ -164,12 +164,12 @@ already running and the app reconciles by polling. When it finishes,
 `SidecarManager` and `AppModel` are `@MainActor`; `phase` flows
 `@Published → Combine sink → AppModel.handle(phase:)`. `APIClient` is an `actor`
 (serializes baseURL/token mutation + requests). Slow/blocking work (probing,
-spawning, export/import file IO) runs in `Task.detached`; UI state is always
-mutated back on the main actor.
+spawning, import file IO) runs in `Task.detached`; export writes from a serial
+URLSession delegate queue. UI state is always mutated back on the main actor.
 
 ## Activity Center (long-running jobs)
 
-Ingest, hygiene, JSON import, and local model install/migrate are tracked on
+Ingest, hygiene, JSON import/export, and local model install/migrate are tracked on
 `AppModel` (`activities`, `ingestStatus`, `hygieneStatus`, `embeddingStatus`)
 and rendered by
 `ActivityRail`, a glass card pinned to the bottom of `DetailPane` (never under
@@ -182,7 +182,10 @@ to reopen the panel. There is no pause primitive — cancel keeps already-saved
 work (ingest ledger / partial hygiene report / imported batches); re-running
 continues from remaining work. Ingest state is
 `idle | running | done | failed | cancelled`. Local model jobs cannot be
-cancelled. Terminal chips auto-dismiss after ~12s.
+cancelled. Terminal chips auto-dismiss after ~12s except export, whose result
+and Finder action remain until dismissed. Export copies the counted JSONL stream
+to a same-volume temporary file and validates completion before replacing the
+destination. Cancellation or a broken stream must preserve an existing file.
 
 ## Build note
 

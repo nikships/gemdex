@@ -1,4 +1,5 @@
 import * as fs from 'fs/promises';
+import { createReadStream } from 'node:fs';
 import * as path from 'path';
 import * as os from 'os';
 import {
@@ -20,7 +21,9 @@ export interface BlobStore {
     /** Persist bytes for an attachment and return a stable, relocatable ref. */
     put(parentId: string, attachmentId: string, data: Buffer): Promise<string>;
     /** Read the bytes for a ref. Throws if the blob is missing. */
-    get(blobRef: string): Promise<Buffer>;
+    get(blobRef: string, signal?: AbortSignal): Promise<Buffer>;
+    /** Pull bytes incrementally where supported (e.g. a local backup of large media). */
+    readChunks?(blobRef: string, signal: AbortSignal): AsyncIterable<Buffer>;
     /** Whether a ref currently resolves to a blob. */
     has(blobRef: string): Promise<boolean>;
     /** Remove every blob belonging to a parent memory. No-op if absent. */
@@ -76,8 +79,12 @@ export class FileBlobStore implements BlobStore {
         return blobRef;
     }
 
-    async get(blobRef: string): Promise<Buffer> {
-        return fs.readFile(this.resolveRef(blobRef));
+    async get(blobRef: string, signal?: AbortSignal): Promise<Buffer> {
+        return fs.readFile(this.resolveRef(blobRef), { signal });
+    }
+
+    readChunks(blobRef: string, signal: AbortSignal): AsyncIterable<Buffer> {
+        return createReadStream(this.resolveRef(blobRef), { signal });
     }
 
     async has(blobRef: string): Promise<boolean> {
@@ -180,11 +187,11 @@ export class S3BlobStore implements BlobStore {
         return blobRef;
     }
 
-    async get(blobRef: string): Promise<Buffer> {
+    async get(blobRef: string, signal?: AbortSignal): Promise<Buffer> {
         const response = await this.client.send(new GetObjectCommand({
             Bucket: this.bucket,
             Key: this.toKey(blobRef),
-        }));
+        }), { abortSignal: signal });
         return S3BlobStore.bodyToBuffer(response.Body as S3Body | undefined);
     }
 

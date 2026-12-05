@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
 import { createServer as httpServer } from "node:http";
 import {
@@ -12,8 +15,10 @@ import {
     FileBlobStore,
     LanceDBVectorDatabase,
     LocalMemoryBackend,
+    LOCAL_TEXT_COLLECTION,
     MLX_MODEL,
     createMemoryApiHandler,
+    getMlxStatus,
 } from "gemdex-core";
 import type { ClaudeCodeReadiness, MemoryBackend } from "gemdex-core";
 import { ClientConfigStore } from "./cli-config.js";
@@ -272,6 +277,7 @@ test("data routes answer 503 needsInstall until the local model is installed", a
             ["GET", "/memories"],
             ["POST", "/recall"],
             ["GET", "/export"],
+            ["GET", "/export.jsonl"],
             ["GET", "/ingest/sources"],
             ["GET", "/hygiene/report"],
         ]) {
@@ -404,6 +410,172 @@ test("export then import round-trips memories", async () => {
     assert.equal(importRes.status, 200);
     assert.ok((await json(importRes)).imported >= 1);
 });
+
+test("JSONL backup of a selected library reports zero or the exact parent count and round-trips each original byte", async () => {
+    const h = await startServer({ token: TEST_TOKEN });
+    const headers = { 'X-Gemdex-Token': TEST_TOKEN };
+    try {
+        const config = {
+            embedding: new FakeEmbedding(),
+            vectorDatabase: new LanceDBVectorDatabase({ uri: path.join(h.root, 'selected', 'lance') }),
+            blobStore: new FileBlobStore(path.join(h.root, 'selected', 'blobs')),
+        };
+        h.ctx.store = new LocalMemoryBackend({ ...config, collectionName: 'selected', legacyCollectionNames: ['older', 'oldest'] });
+        // A default table in the same DB is not part of this selected library.
+        await new LocalMemoryBackend(config).save({ content: 'not in this backup' });
+        const download = async (count: number) => {
+            const res = await fetch(`${h.base}/export.jsonl`, { headers });
+            assert.equal(res.status, 200);
+            assert.equal(res.headers.get('content-type'), 'application/x-ndjson');
+            assert.equal(res.headers.get('x-gemdex-memory-count'), String(count));
+            return res.text();
+        };
+        assert.equal(await download(0), '');
+
+        const data = Buffer.alloc(300_005);
+        for (let i = 0; i < data.length; ++i) data[i] = i % 256;
+        const current = { id: "quoted's::att", title: 'Photo\n☃', content: '', createdAt: 23, updatedAt: 45,
+            attachments: [{ id: 'original', mimeType: 'image/png', data: data.toString('base64'), caption: 'cat "napping"' },
+                { id: 'notes', mimeType: 'text/plain', data: 'YQ==' }] };
+        const older = { id: 'duplicate-parent', title: 'Older', content: 'one\ntwo', createdAt: 11, updatedAt: 14 };
+        const oldest = { ...older, id: 'chunked', content: 'a long line of text\n'.repeat(250) };
+        assert.equal((await h.ctx.store.importRecords([current])).imported, 1);
+        assert.equal((await new LocalMemoryBackend({ ...config, collectionName: 'older' }).importRecords([older])).imported, 1);
+        assert.equal((await new LocalMemoryBackend({ ...config, collectionName: 'oldest' }).importRecords([
+            { ...older, title: 'stale duplicate' }, oldest,
+        ])).imported, 2);
+        const lines = (await download(3)).split('\n');
+        assert.equal(lines.pop(), '', 'including an LF after the last record');
+        const records = lines.map(line => JSON.parse(line));
+        assert.deepEqual(records.sort((a, b) => a.id.localeCompare(b.id)), [oldest, older, current]);
+        const target = makeLocalStore(path.join(h.root, 'restored'));
+        assert.deepEqual(await target.importRecords(records), { imported: 3, failed: 0, errors: [] });
+        assert.deepEqual((await target.readAttachment(current.id, 'original'))?.data, data);
+        assert.equal((await target.get(oldest.id))?.content, oldest.content);
+    } finally {
+        await h.close();
+    }
+});
+
+test("a missing or wrong-size blob interrupts JSONL instead of finishing an incomplete download", async () => {
+    const h = await startServer({ token: TEST_TOKEN });
+    try {
+        const store = makeLocalStore(h.root);
+        h.ctx.store = store;
+        const { id } = await store.save({ content: 'attached', attachments: [{ id: 'raw', mimeType: 'text/plain', data: 'YWJj' }] });
+        const file = path.join(h.root, 'blobs', id, 'raw');
+        for (const damaged of [undefined, 'x', 'extra bytes']) {
+            if (damaged === undefined) fs.unlinkSync(file);
+            else fs.writeFileSync(file, damaged);
+            const res = await fetch(`${h.base}/export.jsonl`, { headers: { 'X-Gemdex-Token': TEST_TOKEN } });
+            assert.equal(res.headers.get('x-gemdex-memory-count'), '1');
+            await assert.rejects(res.text()); // chunked transfer is truncated, not a clean EOF
+        }
+        fs.writeFileSync(file, 'abc');
+        assert.equal((await store.get(id))?.attachments.length, 1);
+    } finally {
+        await h.close();
+    }
+});
+
+test("disconnect aborts an in-flight attachment and releases the backup lock", { timeout: 5000 }, async () => {
+    const h = await startServer({ token: TEST_TOKEN });
+    const client = new AbortController();
+    let enter!: () => void;
+    const reading = new Promise<void>(resolve => { enter = resolve; });
+    let closed!: () => void;
+    const stopped = new Promise<void>(resolve => { closed = resolve; });
+    let reads = 0;
+    class SlowBlobStore extends FileBlobStore {
+        async *readChunks(_ref: string, signal: AbortSignal): AsyncIterable<Buffer> {
+            ++reads;
+            enter();
+            try {
+                await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+                signal.throwIfAborted();
+                yield Buffer.from('x');
+            } finally {
+                closed();
+            }
+        }
+    }
+    try {
+        const store = new LocalMemoryBackend({ embedding: new FakeEmbedding(),
+            vectorDatabase: new LanceDBVectorDatabase({ uri: path.join(h.root, 'lance') }),
+            blobStore: new SlowBlobStore(path.join(h.root, 'blobs')) });
+        h.ctx.store = store;
+        const att = { mimeType: 'text/plain', data: 'eA==' };
+        const memory = await store.save({ content: 'Read then disconnect', attachments: [att, att] });
+        await fetch(`${h.base}/export.jsonl`, { signal: client.signal, headers: { 'X-Gemdex-Token': TEST_TOKEN } });
+        await reading;
+        const writer = store.delete(memory.id);
+        client.abort();
+        await stopped;
+        await writer;
+        assert.equal(reads, 1);
+        assert.equal(await store.get(memory.id), null);
+    } finally {
+        client.abort();
+        await h.close();
+    }
+});
+
+for (const owner of ['export', 'other writer'] as const) {
+    test(`real sidecar SIGTERM during backup: ${owner} owns the lock`, { timeout: 15_000 }, async (t) => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gemdex-backup-quit-'));
+        const root = path.join(home, '.gemdex');
+        const db = new LanceDBVectorDatabase({ uri: path.join(root, 'lance') });
+        // Mount a synthetic library without installing or starting either model.
+        const runtime = getMlxStatus(root).path;
+        fs.mkdirSync(runtime, { recursive: true });
+        fs.writeFileSync(path.join(runtime, 'installed'), path.basename(runtime));
+        const child = spawn(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('./index.ts', import.meta.url)), 'serve', '--port', '0'], {
+            env: { HOME: home, PATH: process.env.PATH, GEMDEX_CLAUDE_PATH: path.join(home, 'absent') },
+            stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        const exited = once(child, 'exit');
+        t.after(async () => {
+            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+            await exited;
+            fs.rmSync(home, { recursive: true, force: true });
+        });
+        const [hello] = await Promise.race([once(child.stdout, 'data'), exited]);
+        const match = /PORT=(\d+) TOKEN=([0-9a-f]{64})/.exec(String(hello));
+        assert.ok(match, 'expected sidecar handshake');
+        const download = () => fetch(`http://127.0.0.1:${match[1]}/export.jsonl`, {
+            headers: { 'X-Gemdex-Token': match[2] }, signal: t.signal,
+        });
+        const quit = async () => {
+            child.kill('SIGTERM'); // same signal sent when quitting the desktop app
+            assert.deepEqual(await exited, [0, null]);
+        };
+        if (owner === 'export') {
+            // A paused client cannot finish this sparse attachment before quit.
+            const size = 64 * 1024 * 1024;
+            fs.mkdirSync(path.join(root, 'blobs'), { recursive: true });
+            const blob = path.join(root, 'blobs', 'transcript');
+            fs.writeFileSync(blob, '');
+            fs.truncateSync(blob, size);
+            await db.createHybridCollection(LOCAL_TEXT_COLLECTION, DIM);
+            await db.insertHybrid(LOCAL_TEXT_COLLECTION, [{ id: 'p::0', relativePath: 'p', vector: Array(DIM).fill(1),
+                startLine: 0, endLine: 0, fileExtension: '', content: 'p', metadata: { title: 'p', fullContent: 'p',
+                    createdAt: 1, updatedAt: 1, attachments: [{ id: 't', mimeType: 'text/plain', blobRef: 'transcript', byteLength: size }] } }]);
+            const res = await download();
+            assert.equal(res.headers.get('x-gemdex-memory-count'), '1');
+            await assert.rejects(db.withMemoryWriteLock(async () => {}), /busy/);
+            await quit();
+            await assert.rejects(res.text());
+            assert.ok((await makeLocalStore(root).save({ content: 'writable after quit' })).id);
+        } else {
+            // Neither a finished backup nor one refused the lock owns it at exit.
+            assert.equal(await (await download()).text(), '');
+            await db.withMemoryWriteLock(async () => {
+                assert.equal((await download()).status, 500);
+                await quit();
+            }); // the original writer alone releases it
+        }
+    });
+}
 
 test("import rejects a missing records array", async () => {
     const res = await post(`${shared.base}/import`, {});
@@ -576,6 +748,7 @@ test("shared memory API handler mounts data routes without the sidecar /config",
     const srvBase = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
     try {
         assert.equal((await fetch(`${srvBase}/config`)).status, 404);
+        assert.equal((await fetch(`${srvBase}/export.jsonl`)).status, 404);
 
         const preflight = await fetch(`${srvBase}/memories`, { method: "OPTIONS" });
         assert.equal(preflight.status, 204);
@@ -662,6 +835,7 @@ test("token: data, settings, ingest and hygiene routes reject a missing or wrong
             ["GET", "/memories"],
             ["POST", "/recall"],
             ["GET", "/export"],
+            ["GET", "/export.jsonl"],
             ["GET", "/settings/embedding"],
             ["POST", "/settings/embedding/install"],
             ["POST", "/settings/embedding/migrate"],

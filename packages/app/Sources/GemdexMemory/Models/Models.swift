@@ -279,24 +279,6 @@ struct ImportResult: Codable, Sendable {
     let errors: [ImportFailure]?
 }
 
-/// A portable export/import record (`GET /export`, `POST /import`). Attachments
-/// are carried inline as base64 so a dump round-trips without the blob dir.
-struct ExportRecord: Codable, Sendable {
-    let id: String
-    let title: String
-    let content: String
-    let createdAt: Double
-    let updatedAt: Double
-    let attachments: [ExportAttachment]?
-}
-
-struct ExportAttachment: Codable, Sendable {
-    let id: String?
-    let mimeType: String
-    let data: String
-    let caption: String?
-}
-
 // MARK: - Chat-history ingestion (`/ingest/*`)
 
 /// One scannable session folder (`GET /ingest/sources` presets/customFolders).

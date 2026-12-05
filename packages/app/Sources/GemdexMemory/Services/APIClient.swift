@@ -257,10 +257,8 @@ actor APIClient {
 
     // MARK: - Export / import
 
-    func exportAll() async throws -> [ExportRecord] {
-        let (data, _) = try await send(makeRequest("GET", "/export"))
-        struct Wrapper: Decodable { let records: [ExportRecord] }
-        return try decode(Wrapper.self, from: data).records
+    func exportRequest() -> URLRequest {
+        makeRequest("GET", "/export.jsonl")
     }
 
     @discardableResult

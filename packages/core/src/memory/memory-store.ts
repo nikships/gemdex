@@ -10,6 +10,7 @@ import { envManager } from '../utils/env-manager';
 import { DEFAULT_HYGIENE_THRESHOLD, normalizedCentroid, cosine } from '../utils/centroid';
 import { chunkMemory, deriveTitle, ChunkOptions } from './chunker';
 import { BlobStore, FileBlobStore } from './blob-store';
+import { JsonlExportOutput, writeJsonlBackup } from './export-jsonl';
 import {
     AttachmentLimits,
     AttachmentValidationError,
@@ -1227,6 +1228,12 @@ export class MemoryStore {
             }
         }
         return { documents: this.buildAttachmentRows(parentId, attachments, vectors, metadata), errors };
+    }
+
+    /** A strict local backup; serialize with writers so an edit cannot replace a blob mid-record. */
+    async exportJsonl(output: JsonlExportOutput): Promise<void> {
+        if (!this.db.withMemoryWriteLock) throw new Error('Backup requires cross-process write locking');
+        await this.db.withMemoryWriteLock(() => writeJsonlBackup(this.db, this.banks, this.blobStore, output), 'read-only-backup');
     }
 
     /** Export all memories as portable records (sorted by updatedAt desc). */

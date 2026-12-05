@@ -80,10 +80,10 @@ export class LanceDBVectorDatabase implements VectorDatabase {
      * Writers in this process (e.g. concurrent ingest digests) queue for the
      * lock; the directory lock below only refuses writers in other processes.
      */
-    async withMemoryWriteLock<T>(operation: () => Promise<T>): Promise<T> {
+    async withMemoryWriteLock<T>(operation: () => Promise<T>, purpose: 'write' | 'read-only-backup' = 'write'): Promise<T> {
         const lock = path.join(this.config.uri!, '.gemdex-memory-write.lock');
         const previous = processWriteQueues.get(lock) ?? Promise.resolve();
-        const run = previous.then(() => this.withDirectoryLock(lock, operation));
+        const run = previous.then(() => this.withDirectoryLock(lock, operation, purpose === 'read-only-backup'));
         const tail = run.then(() => undefined, () => undefined);
         processWriteQueues.set(lock, tail);
         try {
@@ -93,9 +93,18 @@ export class LanceDBVectorDatabase implements VectorDatabase {
         }
     }
 
-    private async withDirectoryLock<T>(lock: string, operation: () => Promise<T>): Promise<T> {
+    private async withDirectoryLock<T>(lock: string, operation: () => Promise<T>, readOnlyBackup: boolean): Promise<T> {
+        // The sidecar's SIGTERM handler calls process.exit(); async finally blocks
+        // won't run. A backup has no partial writes to protect. Acquire and arm
+        // its exit cleanup in one JS turn, and disarm before the next owner.
+        const releaseBackup = () => fs.rmdirSync(lock);
         try {
-            await fs.promises.mkdir(lock);
+            if (readOnlyBackup) {
+                fs.mkdirSync(lock);
+                process.once('exit', releaseBackup);
+            } else {
+                await fs.promises.mkdir(lock);
+            }
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
             throw new Error(`Memory store is busy with another write or migration. Retry after it finishes. ` +
@@ -106,7 +115,12 @@ export class LanceDBVectorDatabase implements VectorDatabase {
         try {
             return await operation();
         } finally {
-            await fs.promises.rmdir(lock);
+            if (readOnlyBackup) {
+                process.off('exit', releaseBackup);
+                releaseBackup();
+            } else {
+                await fs.promises.rmdir(lock);
+            }
         }
     }
 
@@ -408,7 +422,13 @@ export class LanceDBVectorDatabase implements VectorDatabase {
         // Always select the requested fields so we don't pay to ship the vector
         // back when the caller only needs ids/metadata.
         if (outputFields.length > 0) {
-            q = q.select(outputFields);
+            // _rowid is virtual: request it with withRowId(), not select().
+            // Later indexed takes by these physical keys require a stable table.
+            if (outputFields.includes('_rowid')) {
+                q = q.select(outputFields.filter(field => field !== '_rowid')).withRowId();
+            } else {
+                q = q.select(outputFields);
+            }
         }
         if (typeof limit === 'number') {
             q = q.limit(limit);

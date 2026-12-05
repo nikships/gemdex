@@ -118,8 +118,8 @@ export interface VectorDatabase {
     /** Atomic per-table upsert by (relativePath, id), required for local migration. */
     upsertHybrid?(collectionName: string, documents: VectorDocument[]): Promise<void>;
 
-    /** Cross-process exclusion for multi-table memory mutations, when local. */
-    withMemoryWriteLock?<T>(operation: () => Promise<T>): Promise<T>;
+    /** Cross-process exclusion. Only a read-only backup can release its lock on process exit. */
+    withMemoryWriteLock?<T>(operation: () => Promise<T>, purpose?: 'write' | 'read-only-backup'): Promise<T>;
 
     /**
      * Search similar vectors

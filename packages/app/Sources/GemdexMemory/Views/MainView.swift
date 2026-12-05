@@ -81,6 +81,8 @@ struct MainView: View {
             Button(action: exportMemories) {
                 Label("Export", systemImage: "square.and.arrow.up")
             }
+            .disabled(model.exportIsActive)
+            .help(model.exportIsActive ? "Export in progress — see the activity bar" : "Export all memories and attachments as JSONL")
             Button(action: importMemories) {
                 Label("Import", systemImage: model.importIsActive
                       ? "square.and.arrow.down.badge.clock"

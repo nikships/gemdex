@@ -1,5 +1,6 @@
 import * as http from "http";
 import * as crypto from "crypto";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -320,11 +321,43 @@ function hygieneManager(ctx: ServeContext): HygieneManager {
     return ctx.hygieneManager;
 }
 
-function localStore(ctx: ServeContext): MemoryStore {
+function localStore(ctx: ServeContext, operation = 'Memory hygiene'): MemoryStore {
     if (!(ctx.store instanceof LocalMemoryBackend)) {
-        throw new Error('Memory hygiene needs the local memory store.');
+        throw new Error(`${operation} needs the local memory store.`);
     }
     return ctx.store.getStore();
+}
+
+async function sendJsonlBackup(store: MemoryStore, res: http.ServerResponse, corsHeaders: Record<string, string>): Promise<void> {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const abort = () => controller.abort();
+    res.once('close', abort);
+    try {
+        if (res.destroyed) return;
+        await store.exportJsonl({
+            signal,
+            start(count) {
+                res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/x-ndjson',
+                    'X-Gemdex-Memory-Count': String(count), 'Access-Control-Expose-Headers': 'X-Gemdex-Memory-Count',
+                    'Cache-Control': 'no-store' });
+                res.flushHeaders();
+            },
+            async write(chunk) {
+                signal.throwIfAborted();
+                if (!res.write(chunk)) await once(res, 'drain', { signal });
+            },
+        });
+        res.end();
+    } catch (error) {
+        if (signal.aborted) return;
+        if (!res.headersSent) throw error; // normal JSON error before the download starts
+        // Never end a partial chunked response cleanly or append an error record.
+        console.error('[serve] incomplete JSONL export:', errorMessage(error));
+        res.destroy();
+    } finally {
+        res.off('close', abort);
+    }
 }
 
 async function hygieneReportSummary(ctx: ServeContext): Promise<{ report: HygieneReport | null; models: unknown[]; pricingAsOf: string; hygieneReady: boolean }> {
@@ -638,6 +671,11 @@ export function createServer(ctx: ServeContext): http.Server {
 
             if (ctx.store === null) {
                 sendJson(res, 503, { error: INSTALL_HINT, needsInstall: true }, corsHeaders);
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/export.jsonl') {
+                await sendJsonlBackup(localStore(ctx, 'Streaming export'), res, corsHeaders);
                 return;
             }
 

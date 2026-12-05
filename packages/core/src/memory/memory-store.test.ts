@@ -368,6 +368,59 @@ describe('MemoryStore', () => {
         expect(restored!.content).toBe('export A');
     });
 
+    it('streams large multi-chunk libraries with one key scan, bounded metadata reads, and backpressure', async () => {
+        const parents = 96;
+        const chunks = 8;
+        await db.createHybridCollection(LOCAL_TEXT_COLLECTION, DIM);
+        await db.insertHybrid(LOCAL_TEXT_COLLECTION, Array.from({ length: parents * chunks }, (_, i) => {
+            const id = `parent-${Math.floor(i / chunks)}`;
+            return { id: `${id}::${i % chunks}`, relativePath: id, vector: Array(DIM).fill(1),
+                startLine: i % chunks, endLine: chunks, fileExtension: '', content: 'chunk',
+                metadata: { title: id, fullContent: `complete ${id}`, createdAt: 1, updatedAt: 2 } };
+        }));
+        let keyReads = 0;
+        const metadataReads: number[] = [];
+        const query = db.query.bind(db);
+        jest.spyOn(db, 'query').mockImplementation(async (bank, filter, fields, limit) => {
+            expect(fields).not.toContain('vector');
+            expect(fields).not.toContain('content');
+            const rows = await query(bank, filter, fields, limit);
+            if (fields.includes('metadata')) metadataReads.push(rows.length);
+            else keyReads++;
+            return rows;
+        });
+        let pause!: () => void;
+        const paused = new Promise<void>(resolve => { pause = resolve; });
+        let resume!: () => void;
+        const gate = new Promise<void>(resolve => { resume = resolve; });
+        const start = jest.fn();
+        const ids = new Set<string>();
+        const transfer = store.exportJsonl({ signal: new AbortController().signal, start,
+            async write(line) {
+                const record = JSON.parse(line);
+                expect(record.content).toBe(`complete ${record.id}`);
+                ids.add(record.id);
+                if (ids.size === 1) { pause(); await gate; }
+            },
+        });
+        try {
+            // Surface query failures rather than waiting indefinitely for the first record.
+            await Promise.race([paused, transfer]);
+            await new Promise(resolve => setImmediate(resolve));
+            expect(start.mock.calls).toEqual([[parents]]);
+            expect(ids.size).toBe(1);
+            expect(metadataReads).toHaveLength(1);
+            expect(metadataReads[0]).toBeLessThan(parents);
+        } finally {
+            resume();
+            await transfer;
+        }
+        expect(ids.size).toBe(parents);
+        expect(keyReads).toBe(1);
+        expect(metadataReads.reduce((a, b) => a + b, 0)).toBe(parents); // not parents * chunks
+        expect(metadataReads.length).toBeLessThan(parents / 2); // not one scan per parent
+    });
+
     it('importRecords collects per-record failures and imports the rest', async () => {
         const result = await store.importRecords([
             { id: 'import-ok-1', title: 'OK 1', content: 'first good record', createdAt: 1, updatedAt: 2 },

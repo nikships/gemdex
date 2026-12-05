@@ -126,7 +126,7 @@ private struct ActivityRow: View {
 
             if job.isTerminal {
                 if job.canOpen {
-                    Button("Review") {
+                    Button(job.kind == .exportFile ? "Show in Finder" : "Review") {
                         model.openActivity(job.kind)
                     }
                     .controlSize(.small)
@@ -149,7 +149,7 @@ private struct ActivityRow: View {
         switch job.kind {
         case .ingest: return Brand.gold
         case .hygiene: return Brand.sage
-        case .importFile: return Brand.gold
+        case .importFile, .exportFile: return Brand.gold
         case .embedding: return Brand.sage
         }
     }
@@ -171,6 +171,8 @@ private struct ActivityRow: View {
             return "Stop analysis. Partial findings are kept so you can review what finished."
         case .importFile:
             return "Stop after the current batch. Already-imported memories stay."
+        case .exportFile:
+            return "Stop exporting and discard the unfinished file."
         case .embedding:
             return "This job cannot be cancelled mid-flight."
         }

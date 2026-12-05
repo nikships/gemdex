@@ -5,6 +5,7 @@ enum JobKind: String, Equatable, CaseIterable, Sendable {
     case ingest
     case hygiene
     case importFile
+    case exportFile
     case embedding
 
     var systemImage: String {
@@ -12,6 +13,7 @@ enum JobKind: String, Equatable, CaseIterable, Sendable {
         case .ingest: return "tray.and.arrow.down"
         case .hygiene: return "sparkles"
         case .importFile: return "square.and.arrow.down"
+        case .exportFile: return "square.and.arrow.up"
         case .embedding: return "cpu"
         }
     }
@@ -21,6 +23,7 @@ enum JobKind: String, Equatable, CaseIterable, Sendable {
         case .ingest: return "Ingestion"
         case .hygiene: return "Hygiene"
         case .importFile: return "Import"
+        case .exportFile: return "Export"
         case .embedding: return "Local embedding model"
         }
     }

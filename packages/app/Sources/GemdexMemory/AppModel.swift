@@ -112,6 +112,8 @@ final class AppModel: ObservableObject {
     private var claudeCodePollTask: Task<Void, Never>?
     /// Cooperative cancel for client-side import batches.
     private var importCancelRequested = false
+    private var exportTask: URLSessionDataTask?
+    private var exportedFile: URL?
     /// Prevent double-complete UI when a panel and the poller both see "done".
     private var lastIngestTerminalSignature: String?
     private var lastHygieneTerminalSignature: String?
@@ -391,20 +393,39 @@ final class AppModel: ObservableObject {
     // MARK: - Export / import
 
     func exportAll(to url: URL) async {
-        guard let api else { return }
-        do {
-            let records = try await api.exportAll()
-            // Encode + write off the main thread so a large export can't stutter.
-            try await Task.detached(priority: .userInitiated) {
-                let encoder = JSONEncoder()
-                let lines = try records.map { String(data: try encoder.encode($0), encoding: .utf8) ?? "" }
-                let data = Data(lines.joined(separator: "\n").utf8)
-                try data.write(to: url, options: .atomic)
-            }.value
-            setStatus("Exported \(records.count) memories.")
-        } catch {
-            setStatus("Error: \(error.localizedDescription)", isError: true)
+        guard !exportIsActive else { return }
+        guard let api else {
+            finishActivity(kind: .exportFile, phase: .failed, title: "Export unavailable",
+                           detail: "The local store isn't ready. Try again in a moment.", completed: 0, total: 0)
+            return
         }
+        exportedFile = nil
+        let name = url.lastPathComponent
+        upsertActivity(.indeterminate(kind: .exportFile, title: "Preparing export…", detail: "Counting memories for \(name)", canCancel: true, canOpen: false))
+        let request = await api.exportRequest()
+        let transfer = MemoryExport(to: url, report: { state in
+            DispatchQueue.main.async {
+                guard self.activities[.exportFile]?.phase == .running else { return }
+                self.upsertActivity(.running(kind: .exportFile, title: "Exporting memories", completed: state.completed,
+                                             total: state.total, detail: "\(state.size) written · \(name)", canOpen: false))
+            }
+        }, finish: { result in
+            DispatchQueue.main.async {
+                self.exportTask = nil
+                switch result {
+                case .success(let state):
+                    self.exportedFile = url
+                    self.finishActivity(kind: .exportFile, phase: .completed, title: "Export complete",
+                                        detail: "\(Self.countLabel(state.completed)) · \(state.size) · \(name)", completed: state.completed, total: state.total)
+                case .failure(let error):
+                    let cancelled = (error as? URLError)?.code == .cancelled && self.activities[.exportFile]?.phase == .cancelling
+                    self.finishActivity(kind: .exportFile, phase: cancelled ? .cancelled : .failed, title: cancelled ? "Export cancelled" : "Export failed",
+                                        detail: cancelled ? "No export was saved." : "\(error.localizedDescription) No export was saved.", completed: 0, total: 0)
+                }
+            }
+        })
+        exportTask = transfer.start(request)
+        if activities[.exportFile]?.phase == .cancelling { exportTask?.cancel() }
     }
 
     func importFile(_ url: URL) async {
@@ -586,7 +607,7 @@ final class AppModel: ObservableObject {
 
     /// Active + terminal activities ordered for the rail (active first, newest last).
     var activityList: [JobActivity] {
-        let order: [JobKind] = [.ingest, .hygiene, .importFile, .embedding]
+        let order: [JobKind] = [.ingest, .hygiene, .importFile, .exportFile, .embedding]
         return order.compactMap { activities[$0] }
     }
 
@@ -597,6 +618,7 @@ final class AppModel: ObservableObject {
     var ingestIsActive: Bool { activities[.ingest]?.isActive == true }
     var hygieneIsActive: Bool { activities[.hygiene]?.isActive == true }
     var importIsActive: Bool { activities[.importFile]?.isActive == true }
+    var exportIsActive: Bool { activities[.exportFile]?.isActive == true }
 
     /// Convenience mirror used by the legacy import banner path.
     var importActivity: JobActivity? { activities[.importFile] }
@@ -627,6 +649,8 @@ final class AppModel: ObservableObject {
         case .importFile:
             // Import has no dedicated panel; keep the user on the main list.
             break
+        case .exportFile:
+            if let exportedFile { NSWorkspace.shared.activateFileViewerSelecting([exportedFile]) }
         case .embedding:
             guard screen == .ready else { return }
             openSettings(.storage)
@@ -636,6 +660,13 @@ final class AppModel: ObservableObject {
     /// Cooperative / sidecar cancel for the given job kind.
     func cancelActivity(_ kind: JobKind) {
         switch kind {
+        case .exportFile:
+            guard var job = activities[kind], job.phase == .running else { return }
+            job.phase = .cancelling
+            job.canCancel = false
+            job.title = "Cancelling export…"
+            upsertActivity(job)
+            exportTask?.cancel()
         case .importFile:
             importCancelRequested = true
             if var current = activities[.importFile], current.isActive {
@@ -725,8 +756,9 @@ final class AppModel: ObservableObject {
                 self.pruneStaleTerminalActivities()
                 // Poll fast while something is running; slow while only
                 // terminal chips remain so auto-dismiss still runs.
-                let active = self.activities.values.contains(where: \.isActive)
-                let hasTerminal = self.activities.values.contains(where: \.isTerminal)
+                // Export progress is pushed by URLSession, never polled.
+                let active = self.activities.values.contains { $0.kind != .exportFile && $0.isActive }
+                let hasTerminal = self.activities.values.contains { $0.kind != .exportFile && $0.isTerminal }
                 let nanos: UInt64
                 if active {
                     nanos = 1_000_000_000
@@ -926,17 +958,19 @@ final class AppModel: ObservableObject {
             total: total,
             fraction: fraction,
             canCancel: false,
-            canOpen: kind == .ingest || kind == .hygiene || kind == .embedding,
+            canOpen: kind == .ingest || kind == .hygiene || kind == .embedding || (kind == .exportFile && phase == .completed),
             error: error,
             updatedAt: Date()
         )
         // Keep the poller alive briefly so auto-dismiss runs.
-        startActivityMonitoring()
+        if kind != .exportFile { startActivityMonitoring() }
     }
 
     private func pruneStaleTerminalActivities() {
         let cutoff = Date().addingTimeInterval(-Self.terminalDismissSeconds)
-        for (kind, job) in activities where job.isTerminal && job.updatedAt < cutoff {
+        // Large exports may finish while the user is away. Keep the Finder link
+        // or failure visible until dismissed or replaced by another export.
+        for (kind, job) in activities where kind != .exportFile && job.isTerminal && job.updatedAt < cutoff {
             activities[kind] = nil
         }
     }

@@ -78,6 +78,7 @@ Do not treat Origin as a replacement for token authentication.
 | GET | `/settings/inference/models` | yes | OpenRouter structured-output catalog (1 h cache), `defaultModel`; 502 when unreachable |
 | GET | `/settings/auto-ingest` | yes | [Auto-ingest](#auto-ingest) settings and scheduler state |
 | PUT | `/settings/auto-ingest` | yes | `{enabled?, intervalMinutes?, since?}`; 400 on invalid values, else the GET body |
+| GET | `/export.jsonl` | yes | Stream the mounted library as `application/x-ndjson`; `X-Gemdex-Memory-Count` is its decimal parent count, including zero |
 | GET | `/ingest/sources` | yes | Presets, custom folders, models, readiness |
 | POST / DELETE | `/ingest/folders` | yes | Add/remove `{path}` |
 | POST | `/ingest/scan` | yes | Scan `{sources}`, return estimate |
@@ -140,6 +141,10 @@ Data routes delegate to core: `GET|POST /memories`,
 `attachments`. Body limits are 50 MiB by default and
 `LOCAL_ATTACHMENT_BODY_LIMIT` (256 MiB) for attachment-bearing core routes;
 oversize is 413, invalid JSON 400.
+
+Use the sidecar-only `/export.jsonl` for desktop backups. Each portable record ends in LF, including the last; an empty library sends no bytes. Include configured legacy indexes once per parent. On a missing or incomplete blob, interrupt the transfer. Clients should replace their destination only after a successful transfer with the advertised number of complete records. Keep `GET /export` and BYOI `/v1/export` as JSON `{records}`.
+
+The backup holds the library write lock to keep metadata and blob bytes consistent. Sidecar writes queue; other processes must retry. Release the backup's own lock on disconnect or ordinary app quit. Interrupted mutations retain their existing crash-recovery rules.
 
 ## Inference and ingestion
 
