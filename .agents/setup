@@ -41,16 +41,18 @@ ensure_apt_packages() {
 }
 
 ensure_pnpm() {
-    if ! command -v corepack >/dev/null 2>&1; then
-        echo "corepack is required to pin pnpm ${PNPM_VERSION}" >&2
-        exit 1
-    fi
     mkdir -p "${HOME}/.local/bin"
     # The image ships pnpm 12 at /usr/local/bin, which treats onlyBuiltDependencies
     # as legacy and fails install with ERR_PNPM_IGNORED_BUILDS. Pin the CI version
     # into ~/.local/bin so later login shells keep seeing it.
-    corepack enable --install-directory "${HOME}/.local/bin"
-    corepack prepare "pnpm@${PNPM_VERSION}" --activate
+    if [[ "$(pnpm --version 2>/dev/null)" != "${PNPM_VERSION}" ]]; then
+        if command -v corepack >/dev/null 2>&1; then
+            corepack enable --install-directory "${HOME}/.local/bin"
+            corepack prepare "pnpm@${PNPM_VERSION}" --activate
+        else
+            npm install --global --prefix "${HOME}/.local" "pnpm@${PNPM_VERSION}"
+        fi
+    fi
     hash -r 2>/dev/null || true
     local version
     version="$(command -v pnpm >/dev/null && pnpm --version)"
@@ -81,7 +83,7 @@ ensure_uv() {
 
 link_python313() {
     local python_bin dest
-    python_bin="$(uv python find 3.13)"
+    python_bin="$(realpath "$(uv python find --managed-python 3.13)")"
     dest="$HOME/.local/bin/python3.13"
     mkdir -p "$HOME/.local/bin"
     ln -sfn "$python_bin" "$dest"
@@ -144,7 +146,7 @@ step "uv" ensure_uv
 step "Python 3.13" uv python install 3.13
 step "Link python3.13" link_python313
 
-step "JS workspace (frozen lockfile)" pnpm install --frozen-lockfile
+step "JS workspace (frozen lockfile)" env CI=true pnpm install --frozen-lockfile
 step "Build TS packages" pnpm build
 
 step "Python: gemdex-mcp-http" uv sync --frozen --python 3.13 --directory packages/mcp-http
