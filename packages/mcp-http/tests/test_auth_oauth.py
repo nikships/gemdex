@@ -106,6 +106,13 @@ def test_issuer_equals_base_url() -> None:
     assert str(built.issuer_url).rstrip("/") == "https://mcp.example.com"
 
 
+def test_client_facing_token_lifetimes_come_from_config() -> None:
+    """Without these the proxy mirrors Google's one-hour access token."""
+    built = provider(access_token_ttl_seconds=7 * 86_400, refresh_token_ttl_seconds=90 * 86_400)
+    assert built._fastmcp_access_token_expiry_seconds == 7 * 86_400
+    assert built._fallback_refresh_token_expiry_seconds == 90 * 86_400
+
+
 def test_requested_scopes_are_minimal() -> None:
     assert set(provider().required_scopes or []) <= {
         "openid",

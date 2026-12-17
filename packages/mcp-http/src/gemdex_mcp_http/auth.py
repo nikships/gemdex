@@ -156,6 +156,11 @@ def build_auth_provider(config: Config) -> AuthProvider | None:
             # Google runs its own consent screen; a second FastMCP-rendered one
             # adds a click without adding a decision.
             require_authorization_consent="external",
+            # Google omits refresh_expires_in, so this is the lifetime of the
+            # refresh token we issue. Google stays the authority: if it revokes
+            # the grant, the client gets invalid_grant regardless of this value.
+            fallback_refresh_token_expiry_seconds=config.refresh_token_ttl_seconds,
+            fastmcp_access_token_expiry_seconds=config.access_token_ttl_seconds,
         )
 
     # config.client_token is non-None whenever static mode is not authless.

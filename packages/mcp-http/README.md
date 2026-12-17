@@ -60,6 +60,8 @@ non-zero rather than booting into a broken state.
 | `GOOGLE_OAUTH_CLIENT_SECRET` | **yes**² | — | Client secret for that OAuth client (`GOCSPX-…`). |
 | `GEMDEX_MCP_BASE_URL` | **yes**² | — | Public base URL clients reach this server at. Becomes the OAuth issuer and resource identity, so it must match exactly. |
 | `GEMDEX_ALLOWED_EMAIL` | **yes**² | — | The **single** Google account allowed to use this server. Every other identity is rejected. |
+| `GEMDEX_MCP_ACCESS_TOKEN_TTL_DAYS` | no | `30` | `google` mode. Lifetime of the access token issued to MCP clients. Google's own token lasts an hour; the server refreshes it transparently on each request, so this does not extend Google's session. |
+| `GEMDEX_MCP_REFRESH_TOKEN_TTL_DAYS` | no | `365` | `google` mode. Lifetime of the refresh token issued to MCP clients. Google can still revoke the grant earlier (see the consent screen note below). |
 | `GEMDEX_MCP_HTTP_UNSAFE_NO_AUTH` | no | `false` | Explicitly disable client auth. Loopback dev only — never expose. |
 | `GEMDEX_SERVER_URL` | no | `http://127.0.0.1:8765` | Base URL of the BYOI server (no `/v1` suffix). |
 | `GEMDEX_MCP_HTTP_HOST` | no | `127.0.0.1` | Bind address. Loopback by default; see the bind note below. |
