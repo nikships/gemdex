@@ -17,6 +17,17 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 DEFAULT_TIMEOUT_MS = 30_000
 
+#: Lifetimes of the tokens this server hands to MCP clients. Google's own access
+#: token lasts an hour, and `OAuthProxy` mirrors that by default, so every client
+#: would have to refresh hourly. Refresh tokens rotate with one-time use, so two
+#: processes sharing one credential race and the loser is forced through a full
+#: browser sign-in. A long client-facing access token removes almost all refreshes.
+#: It does not extend Google's session: the proxy re-validates the stored Google
+#: token on every request and refreshes it transparently.
+DEFAULT_ACCESS_TOKEN_TTL_DAYS = 30
+DEFAULT_REFRESH_TOKEN_TTL_DAYS = 365
+_SECONDS_PER_DAY = 24 * 60 * 60
+
 #: `static` = one shared bearer, loopback dev only. `google` = OAuth 2.1
 #: resource server delegating to Google, restricted to a single allowlisted
 #: email. There is deliberately no "any Google account" mode.
@@ -93,6 +104,10 @@ class Config:
     """The single Google account permitted to use this server. Non-`None` iff
     `auth_mode == "google"`."""
     allowed_email: str | None
+    #: Lifetime of the access token issued to MCP clients, in seconds. Google mode only.
+    access_token_ttl_seconds: int = DEFAULT_ACCESS_TOKEN_TTL_DAYS * _SECONDS_PER_DAY
+    #: Lifetime of the refresh token issued to MCP clients, in seconds. Google mode only.
+    refresh_token_ttl_seconds: int = DEFAULT_REFRESH_TOKEN_TTL_DAYS * _SECONDS_PER_DAY
 
     @property
     def endpoint(self) -> str:
@@ -264,4 +279,16 @@ def load_config(env: dict[str, str] | None = None, dotenv_path: Path | None = No
         google_client_secret=google.client_secret if google else None,
         public_base_url=google.base_url if google else None,
         allowed_email=google.allowed_email if google else None,
+        access_token_ttl_seconds=_parse_positive_int(
+            source.get("GEMDEX_MCP_ACCESS_TOKEN_TTL_DAYS"),
+            "GEMDEX_MCP_ACCESS_TOKEN_TTL_DAYS",
+            DEFAULT_ACCESS_TOKEN_TTL_DAYS,
+        )
+        * _SECONDS_PER_DAY,
+        refresh_token_ttl_seconds=_parse_positive_int(
+            source.get("GEMDEX_MCP_REFRESH_TOKEN_TTL_DAYS"),
+            "GEMDEX_MCP_REFRESH_TOKEN_TTL_DAYS",
+            DEFAULT_REFRESH_TOKEN_TTL_DAYS,
+        )
+        * _SECONDS_PER_DAY,
     )

@@ -117,6 +117,28 @@ def test_google_mode_resolves() -> None:
     assert config.redirect_uri == "https://mcp.example.com/auth/callback"
 
 
+def test_token_lifetimes_default_to_30_and_365_days() -> None:
+    config = load_config(env=google_env(), dotenv_path=Path("/nonexistent"))
+    assert config.access_token_ttl_seconds == 30 * 86_400
+    assert config.refresh_token_ttl_seconds == 365 * 86_400
+
+
+def test_token_lifetimes_are_configurable_in_days() -> None:
+    config = load_config(
+        env=google_env(GEMDEX_MCP_ACCESS_TOKEN_TTL_DAYS="7", GEMDEX_MCP_REFRESH_TOKEN_TTL_DAYS="90"),
+        dotenv_path=Path("/nonexistent"),
+    )
+    assert config.access_token_ttl_seconds == 7 * 86_400
+    assert config.refresh_token_ttl_seconds == 90 * 86_400
+
+
+@pytest.mark.parametrize("name", ["GEMDEX_MCP_ACCESS_TOKEN_TTL_DAYS", "GEMDEX_MCP_REFRESH_TOKEN_TTL_DAYS"])
+@pytest.mark.parametrize("value", ["0", "-1", "soon"])
+def test_invalid_token_lifetime_rejected(name: str, value: str) -> None:
+    with pytest.raises(ConfigError, match=f"Invalid {name}"):
+        load_config(env=google_env(**{name: value}), dotenv_path=Path("/nonexistent"))
+
+
 def test_static_is_the_default_mode() -> None:
     config = load_config(
         env={"GEMDEX_SERVER_TOKEN": "t", "GEMDEX_MCP_HTTP_TOKEN": "c"}, dotenv_path=Path("/nonexistent")
