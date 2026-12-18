@@ -10,9 +10,11 @@ import {
     LanceDBVectorDatabase,
     LEGACY_BGE_M3_COLLECTION,
     LEGACY_GEMINI_COLLECTION,
+    LEGACY_MLX_EMBEDDINGGEMMA2_COLLECTION,
+    LITERT_INSTALL_ID,
+    LITERT_MODEL,
     LocalMemoryBackend,
-    MLX_MODEL,
-    getMlxStatus,
+    getLiteRtStatus,
 } from 'gemdex-core';
 import { ClientConfigStore } from './cli-config.js';
 import {
@@ -43,9 +45,9 @@ class FakeEmbedding extends Embedding {
  * path getMlxStatus reports.
  */
 function markModelInstalled(rootDir: string): void {
-    const status = getMlxStatus(rootDir);
+    const status = getLiteRtStatus(rootDir);
     fs.mkdirSync(status.path, { recursive: true });
-    fs.writeFileSync(path.join(status.path, 'installed'), path.basename(status.path));
+    fs.writeFileSync(path.join(status.path, 'installed'), LITERT_INSTALL_ID);
 }
 
 /** Store memories in an older index (Gemini by default) the way earlier releases did. */
@@ -81,7 +83,7 @@ afterEach(() => {
 test('localModelStatus reports not-installed with the pinned model for a fresh root', () => {
     assert.deepEqual(localModelStatus(store), {
         installed: false,
-        model: MLX_MODEL,
+        model: LITERT_MODEL,
         status: 'not-installed',
     });
 });
@@ -90,7 +92,7 @@ test('localModelStatus reports installed once the runtime marker exists', () => 
     markModelInstalled(rootDir);
     assert.deepEqual(localModelStatus(store), {
         installed: true,
-        model: MLX_MODEL,
+        model: LITERT_MODEL,
         status: 'installed',
     });
 });
@@ -117,7 +119,7 @@ test('localModelStatusWithLegacy counts memories still in the legacy Gemini inde
 
 test('upgrading from a BGE-M3 release needs a fresh install, then counts both older indexes', async () => {
     // A BGE-M3-era runtime lives under a different install id and is not reused.
-    const previousRuntime = path.join(path.dirname(getMlxStatus(rootDir).path), 'previous-bge-m3-install');
+    const previousRuntime = path.join(rootDir, 'mlx', 'previous-bge-m3-install');
     fs.mkdirSync(previousRuntime, { recursive: true });
     fs.writeFileSync(path.join(previousRuntime, 'installed'), 'previous-bge-m3-install');
     assert.equal(localModelStatus(store).status, 'not-installed');
@@ -148,7 +150,7 @@ test('migrateLegacyMemories with an empty legacy index completes and reports 0/0
 test('installLocalModel refuses while another install holds the lock, without downloading', async () => {
     // A live PID in the lock makes the installer fail before any network work.
     // On non-Apple-Silicon hosts the platform check fails even earlier.
-    const lockDir = path.dirname(getMlxStatus(rootDir).path);
+    const lockDir = getLiteRtStatus(rootDir).path;
     fs.mkdirSync(lockDir, { recursive: true });
     fs.writeFileSync(path.join(lockDir, 'install.lock'), `${process.pid}:held-by-test`);
     await assert.rejects(

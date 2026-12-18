@@ -16,9 +16,10 @@ import {
     LanceDBVectorDatabase,
     LocalMemoryBackend,
     LOCAL_TEXT_COLLECTION,
-    MLX_MODEL,
+    LITERT_INSTALL_ID,
+    LITERT_MODEL,
     createMemoryApiHandler,
-    getMlxStatus,
+    getLiteRtStatus,
 } from "gemdex-core";
 import type { ClaudeCodeReadiness, MemoryBackend } from "gemdex-core";
 import { ClientConfigStore } from "./cli-config.js";
@@ -158,7 +159,7 @@ test("GET /config reports store, local model and Claude Code status", async () =
     assert.equal(res.status, 200);
     assert.deepEqual(await json(res), {
         configured: true,
-        embedding: { installed: false, model: MLX_MODEL, status: "not-installed" },
+        embedding: { installed: false, model: LITERT_MODEL, status: "not-installed" },
         claudeCode: READY,
         inference: { provider: "claude-code", status: "ready", model: "haiku" },
     });
@@ -251,12 +252,12 @@ test("a throwing Claude Code probe is reported as an error, not a crash", async 
 test("GET /config reflects a running local model job", async () => {
     const h = await startServer({
         claudeCode: READY,
-        localModelJob: { installed: false, model: MLX_MODEL, status: "installing", message: "Downloading" },
+        localModelJob: { installed: false, model: LITERT_MODEL, status: "installing", message: "Downloading" },
     });
     try {
         const body = await json(await fetch(`${h.base}/config`));
         assert.equal(body.configured, false);
-        assert.deepEqual(body.embedding, { installed: false, model: MLX_MODEL, status: "installing", message: "Downloading" });
+        assert.deepEqual(body.embedding, { installed: false, model: LITERT_MODEL, status: "installing", message: "Downloading" });
     } finally {
         await h.close();
     }
@@ -330,7 +331,7 @@ test("the store is not auto-mounted while a local model job is running", async (
         claudeCode: READY,
         isModelInstalled: () => true,
         createBackend: () => { built += 1; return {} as MemoryBackend; },
-        localModelJob: { installed: true, model: MLX_MODEL, status: "migrating" },
+        localModelJob: { installed: true, model: LITERT_MODEL, status: "migrating" },
     });
     try {
         const res = await fetch(`${h.base}/memories`);
@@ -526,9 +527,9 @@ for (const owner of ['export', 'other writer'] as const) {
         const root = path.join(home, '.gemdex');
         const db = new LanceDBVectorDatabase({ uri: path.join(root, 'lance') });
         // Mount a synthetic library without installing or starting either model.
-        const runtime = getMlxStatus(root).path;
+        const runtime = getLiteRtStatus(root).path;
         fs.mkdirSync(runtime, { recursive: true });
-        fs.writeFileSync(path.join(runtime, 'installed'), path.basename(runtime));
+        fs.writeFileSync(path.join(runtime, 'installed'), LITERT_INSTALL_ID);
         const child = spawn(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('./index.ts', import.meta.url)), 'serve', '--port', '0'], {
             env: { HOME: home, PATH: process.env.PATH, GEMDEX_CLAUDE_PATH: path.join(home, 'absent') },
             stdio: ['ignore', 'pipe', 'inherit'],

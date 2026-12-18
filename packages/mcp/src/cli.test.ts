@@ -10,10 +10,11 @@ import {
     LanceDBVectorDatabase,
     LEGACY_GEMINI_COLLECTION,
     LocalMemoryBackend,
-    MLX_MODEL,
+    LITERT_INSTALL_ID,
+    LITERT_MODEL,
     TRANSCRIPT_ATTACHMENT_CAPTION,
     TRANSCRIPT_ATTACHMENT_ID,
-    getMlxStatus,
+    getLiteRtStatus,
 } from 'gemdex-core';
 import type {
     AttachmentBytes,
@@ -103,9 +104,9 @@ function writeClaudeSession(filePath: string, sessionId: string): void {
 }
 
 function markModelInstalled(rootDir: string): void {
-    const status = getMlxStatus(rootDir);
+    const status = getLiteRtStatus(rootDir);
     fs.mkdirSync(status.path, { recursive: true });
-    fs.writeFileSync(path.join(status.path, 'installed'), path.basename(status.path));
+    fs.writeFileSync(path.join(status.path, 'installed'), LITERT_INSTALL_ID);
 }
 
 /**
@@ -209,7 +210,7 @@ test('install and migrate reject extra arguments with a usage error', async () =
 test('install surfaces installer refusals and never reports success', async () => {
     // A live PID holding the lock makes the installer stop before any
     // download; a non-Apple-Silicon host fails on the platform check first.
-    const lockDir = path.dirname(getMlxStatus(rootDir).path);
+    const lockDir = getLiteRtStatus(rootDir).path;
     fs.mkdirSync(lockDir, { recursive: true });
     fs.writeFileSync(path.join(lockDir, 'install.lock'), `${process.pid}:held-by-test`);
 
@@ -238,7 +239,7 @@ test('status reports store path, model state and Claude Code readiness', async (
     const result = await run(['status'], { checkClaudeCode: ready });
     assert.equal(result.code, 0);
     assert.match(result.stdout, new RegExp(`Store: ${path.join(rootDir, 'lance').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-    assert.match(result.stdout, new RegExp(`Local model: not-installed \\(${MLX_MODEL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)`));
+    assert.match(result.stdout, new RegExp(`Local model: not-installed \\(${LITERT_MODEL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)`));
     assert.doesNotMatch(result.stdout, /Memories awaiting index migration/);
     assert.match(result.stdout, /Claude Code \(ingestion \+ hygiene\): ready \(2\.1\.0\) at \/opt\/claude/);
 });

@@ -28,7 +28,7 @@ export function createConfig(getEnv: EnvGetter = defaultEnvGetter): GemdexConfig
 export function logConfigurationSummary(config: GemdexConfig): void {
     console.log(`[MCP] 🧠 Starting Gemdex Memory MCP Server`);
     console.log(`[MCP]   Server: ${config.name} v${config.version}`);
-    console.log(`[MCP]   Embedding: local EmbeddingGemma 2 (MLX)`);
+    console.log(`[MCP]   Embedding: local EmbeddingGemma 2 (Apple Core AI ANE)`);
     console.log(`[MCP]   LanceDB Path: ${config.lancedbPath || '[default: ~/.gemdex/lance]'}`);
 }
 
@@ -37,9 +37,9 @@ export function showHelpMessage(): void {
 Gemdex — local memory layer for AI coding agents (on-device EmbeddingGemma 2 embeddings + LanceDB)
 
 Usage:
-  npx gemdex-mcp install           Install the managed EmbeddingGemma 2 MLX runtime
-                                   and model (Apple Silicon only; explicit ~1.45 GB
-                                   download).
+  npx gemdex-mcp install           Install the LiteRT-LM Apple Core AI (ANE) runtime
+                                   and EmbeddingGemma 2 model (macOS 27+ Apple Silicon;
+                                   ~500 MB download).
   npx gemdex-mcp migrate           Restore missing media search entries and migrate
                                    older BGE-M3 or Gemini indexes. Keeps files.
   npx gemdex-mcp status            Show local model, Claude Code and store status.
