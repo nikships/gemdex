@@ -55,8 +55,8 @@ Usage:
   gemdex backfill-transcripts [--force] [--dry-run]
   gemdex ingest-history [--source claude|factory|codex|antigravity|PATH]... [--model MODEL] [--dry-run]
 
-install downloads the managed Python/MLX runtime and the pinned EmbeddingGemma 2
-model (Apple Silicon only, ~1.45 GB). It is the only step that downloads anything.
+install downloads the LiteRT-LM Apple Core AI (ANE) runtime and EmbeddingGemma 2
+model (macOS 27+ Apple Silicon, ~500 MB). It is the only step that downloads anything.
 
 migrate restores missing image, audio and video search entries from saved files
 and migrates older BGE-M3 or Gemini indexes. It does not restore an old snapshot.

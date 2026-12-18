@@ -30,7 +30,7 @@ import {
     codexPresetFolder,
     discoverSessionFiles,
     factoryPresetFolder,
-    getMlxStatus,
+    getLiteRtStatus,
     handleMemoryApiRequest,
     LOCAL_ATTACHMENT_BODY_LIMIT,
     readBody,
@@ -110,7 +110,7 @@ export interface ServeContext {
 }
 
 function modelInstalled(ctx: ServeContext): boolean {
-    return (ctx.isModelInstalled ?? (() => getMlxStatus(clientConfigStore(ctx).rootDir).installed))();
+    return (ctx.isModelInstalled ?? (() => getLiteRtStatus(clientConfigStore(ctx).rootDir).installed))();
 }
 
 function buildStore(ctx: ServeContext): MemoryBackend | null {

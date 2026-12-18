@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { getMlxStatus } from 'gemdex-core';
+import { LITERT_INSTALL_ID, getLiteRtStatus } from 'gemdex-core';
 import { SETUP_GUIDANCE } from './onboarding.js';
 import { MCP_TOOL_NAMES } from './tool-names.js';
 
@@ -51,9 +51,9 @@ test('fresh stdio connection discovers all seven tools, each explains setup, and
 
         // Simulate `npx gemdex-mcp install` finishing in another terminal: the
         // next call builds the backend without a reconnect.
-        const runtime = getMlxStatus(path.join(home, '.gemdex')).path;
+        const runtime = getLiteRtStatus(path.join(home, '.gemdex')).path;
         await fs.mkdir(runtime, { recursive: true });
-        await fs.writeFile(path.join(runtime, 'installed'), path.basename(runtime));
+        await fs.writeFile(path.join(runtime, 'installed'), LITERT_INSTALL_ID);
 
         const repaired = await client.callTool({ name: 'get_memory', arguments: { id: 'missing-id' } });
         assert.equal(repaired.isError, true);

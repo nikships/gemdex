@@ -42,8 +42,10 @@ import {
 } from './types';
 export type { AttachmentBytes } from './types';
 
-/** The local index (EmbeddingGemma 2 via MLX, 768 dimensions): text chunks and media in one space. */
-export const LOCAL_TEXT_COLLECTION = 'memories_mlx_embeddinggemma2_8bit';
+/** The local index (EmbeddingGemma 2 via LiteRT-LM Apple Core AI ANE, 768 dimensions). */
+export const LOCAL_TEXT_COLLECTION = 'memories_litert_embeddinggemma2_coreai';
+/** The index written by earlier MLX EmbeddingGemma 2 releases (768 dimensions). */
+export const LEGACY_MLX_EMBEDDINGGEMMA2_COLLECTION = 'memories_mlx_embeddinggemma2_8bit';
 /** The index written by earlier BGE-M3 MLX releases (1024 dimensions). */
 export const LEGACY_BGE_M3_COLLECTION = 'memories_mlx_bge_m3_8bit';
 /** The index written by earlier Gemini-embedded releases (3072 dimensions). */
@@ -52,7 +54,7 @@ const DEFAULT_PREVIEW_LENGTH = 200;
 const LIST_FETCH_LIMIT = 100000;
 /** Reciprocal Rank Fusion constant for the hybrid (dense + BM25) text path. */
 const RECALL_RRF_K = 100;
-/** Texts per embedding request; the MLX worker caps a batch at 16. */
+/** Texts per embedding request; the LiteRT worker caps a batch at 32. */
 const EMBED_BATCH_SIZE = 16;
 /**
  * Save-time similar-memory detection: how many ANN candidates to pull for

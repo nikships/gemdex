@@ -160,7 +160,7 @@ struct ClaudeCodeReadiness: Codable, Equatable, Sendable {
     var isChecking: Bool { status == "checking" }
 }
 
-/// Local embedding model (EmbeddingGemma 2 via MLX) and its explicit install/migrate job
+/// Local embedding model (EmbeddingGemma 2 via LiteRT-LM Apple Core AI ANE) and its explicit install/migrate job
 /// snapshot. Status is one of
 /// `not-installed | installed | installing | migrating | error`.
 struct EmbeddingStatus: Codable, Equatable, Sendable {

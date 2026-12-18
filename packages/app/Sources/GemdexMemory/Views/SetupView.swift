@@ -19,7 +19,7 @@ struct SetupView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     EmbeddingModelPanel(allowsMigration: false)
-                    Label("Requires a Mac with Apple Silicon (M1 or later). MLX does not run on Intel Macs.",
+                    Label("Requires an Apple Silicon Mac running macOS 27 or later (Apple Neural Engine).",
                           systemImage: "cpu")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -119,7 +119,7 @@ struct EmbeddingModelPanel: View {
             Button("Cancel", role: .cancel) {}
             Button("Download & install") { Task { await model.startEmbeddingJob(.install) } }
         } message: {
-            Text("Downloads the MLX runtime and the EmbeddingGemma 2 model (about 1.5 GB to download, 1.9 GB on disk) to this Mac. Requires Apple Silicon. Keep Gemdex running until it finishes.")
+            Text("Downloads the LiteRT-LM Apple Core AI runtime and EmbeddingGemma 2 model (~500 MB) to this Mac. Requires Apple Silicon and macOS 27+. Keep Gemdex running until it finishes.")
         }
     }
 

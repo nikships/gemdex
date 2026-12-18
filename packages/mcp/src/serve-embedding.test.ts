@@ -10,9 +10,10 @@ import {
     FileBlobStore,
     LanceDBVectorDatabase,
     LEGACY_GEMINI_COLLECTION,
+    LITERT_INSTALL_ID,
+    LITERT_MODEL,
     LocalMemoryBackend,
-    MLX_MODEL,
-    getMlxStatus,
+    getLiteRtStatus,
 } from 'gemdex-core';
 import type { MemoryBackend } from 'gemdex-core';
 import { ClientConfigStore } from './cli-config.js';
@@ -38,9 +39,9 @@ class FakeEmbedding extends Embedding {
 }
 
 function markModelInstalled(rootDir: string): void {
-    const status = getMlxStatus(rootDir);
+    const status = getLiteRtStatus(rootDir);
     fs.mkdirSync(status.path, { recursive: true });
-    fs.writeFileSync(path.join(status.path, 'installed'), path.basename(status.path));
+    fs.writeFileSync(path.join(status.path, 'installed'), LITERT_INSTALL_ID);
 }
 
 async function seedLegacyMemories(rootDir: string, count: number): Promise<void> {
@@ -93,7 +94,7 @@ beforeEach(async () => {
         clientConfigStore,
         claudeCode: { status: 'ready', checkedAt: 1 },
         checkClaudeCode: async () => ({ status: 'ready', checkedAt: 2 }),
-        isModelInstalled: () => getMlxStatus(rootDir).installed,
+        isModelInstalled: () => getLiteRtStatus(rootDir).installed,
         createBackend: () => {
             built += 1;
             return { list: async () => [] } as unknown as MemoryBackend;
@@ -141,12 +142,12 @@ test('GET /settings/embedding requires the token and a matching origin', async (
 });
 
 test('GET /settings/embedding reports not-installed without legacyMemories before install', async () => {
-    assert.deepEqual(await getStatus(), { installed: false, model: MLX_MODEL, status: 'not-installed' });
+    assert.deepEqual(await getStatus(), { installed: false, model: LITERT_MODEL, status: 'not-installed' });
 });
 
 test('GET /settings/embedding distinguishes media-only repair from incompatible indexes', async () => {
     markModelInstalled(rootDir);
-    assert.deepEqual(await getStatus(), { installed: true, model: MLX_MODEL, status: 'installed', legacyMemories: 0, requiresReembedding: false });
+    assert.deepEqual(await getStatus(), { installed: true, model: LITERT_MODEL, status: 'installed', legacyMemories: 0, requiresReembedding: false });
 
     const textOnly = new LocalMemoryBackend({
         embedding: new FakeEmbedding(),
@@ -182,7 +183,7 @@ test('POST /settings/embedding/migrate answers 400 with the install hint before 
 
 test('install and migrate answer 409 while another local model job is running', async () => {
     for (const status of ['installing', 'migrating'] as const) {
-        ctx.localModelJob = { installed: false, model: MLX_MODEL, status };
+        ctx.localModelJob = { installed: false, model: LITERT_MODEL, status };
         assert.equal((await post('/settings/embedding/install')).status, 409);
         assert.equal((await post('/settings/embedding/migrate')).status, 409);
         // GET reports the running job verbatim.
@@ -192,14 +193,14 @@ test('install and migrate answer 409 while another local model job is running', 
 
 test('a finished or failed job does not block a new operation', async () => {
     markModelInstalled(rootDir);
-    ctx.localModelJob = { installed: true, model: MLX_MODEL, status: 'error', message: 'previous failure' };
+    ctx.localModelJob = { installed: true, model: LITERT_MODEL, status: 'error', message: 'previous failure' };
     const res = await post('/settings/embedding/migrate');
     assert.equal(res.status, 202);
     await waitForJob((status) => status.status !== 'migrating');
 });
 
 test('a model installed outside the sidecar mounts the store even after a failed install job', async () => {
-    ctx.localModelJob = { installed: false, model: MLX_MODEL, status: 'error', message: 'offline' };
+    ctx.localModelJob = { installed: false, model: LITERT_MODEL, status: 'error', message: 'offline' };
     assert.equal((await fetch(base + '/memories', { headers })).status, 503);
 
     markModelInstalled(rootDir);
@@ -266,7 +267,7 @@ test('a migrate that cannot embed reports an error job and keeps legacy memories
 test('install runs as a job and surfaces installer refusals without downloading', async () => {
     // A live PID in the install lock stops the installer before any network
     // work; off Apple Silicon the platform check refuses first.
-    const lockDir = path.dirname(getMlxStatus(rootDir).path);
+    const lockDir = getLiteRtStatus(rootDir).path;
     fs.mkdirSync(lockDir, { recursive: true });
     fs.writeFileSync(path.join(lockDir, 'install.lock'), `${process.pid}:held-by-test`);
 

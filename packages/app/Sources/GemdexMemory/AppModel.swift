@@ -1140,7 +1140,7 @@ final class AppModel: ObservableObject {
         case "migrating": return "Restoring search…"
         case "error": return "Local: model error"
         case "not-installed": return "Local: model not installed"
-        default: return config.configured ? "Local: EmbeddingGemma 2 (MLX)" : "Local: model not installed"
+        default: return config.configured ? "Local: EmbeddingGemma 2 (Core AI ANE)" : "Local: model not installed"
         }
     }
 

@@ -228,7 +228,7 @@ describe('MemoryStore', () => {
     });
 
     it('writes to the local text collection by default', async () => {
-        expect(LOCAL_TEXT_COLLECTION).toBe('memories_mlx_embeddinggemma2_8bit');
+        expect(LOCAL_TEXT_COLLECTION).toBe('memories_litert_embeddinggemma2_coreai');
         await store.save({ content: 'default collection' });
         expect(await readRows(db, LOCAL_TEXT_COLLECTION)).toHaveLength(1);
         expect(await db.hasCollection(LEGACY_GEMINI_COLLECTION)).toBe(false);
