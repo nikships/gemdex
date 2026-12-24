@@ -6,6 +6,16 @@ packages:
   # `pnpm install` and `pnpm --filter gemdex-web build` reach it.
   - packages/web/frontend
 
+# pnpm 11+ reads allowBuilds and fails the install on any undecided build script.
+# The denied packages work without theirs. Older pnpm (packages/web/Dockerfile
+# pins 10.19.0) only knows onlyBuiltDependencies, so keep both in step.
+allowBuilds:
+  "@lancedb/lancedb": true
+  "@google/genai": false
+  esbuild: false
+  protobufjs: false
+  unrs-resolver: false
+
 onlyBuiltDependencies:
   - "@lancedb/lancedb"
 

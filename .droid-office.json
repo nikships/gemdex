@@ -1,0 +1,6 @@
+{
+  "worktree": {
+    "setup": "pnpm install --frozen-lockfile && pnpm build:core && uv sync --frozen --python 3.13 --directory packages/mcp-http && uv sync --frozen --python 3.13 --directory packages/web && npm ci --prefix website",
+    "copy": []
+  }
+}

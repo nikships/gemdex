@@ -67,6 +67,8 @@ behavior changes; they cite implementation paths.
   Python packages have separate checks in their own instructions.
 - `pnpm-workspace.yaml` pins the Jest family to `30.3.0` and allows the native
   `@lancedb/lancedb` install build. Do not unpin casually.
+- `.droid-office.json` sets up new Droid Office worktrees: pnpm, both uv projects,
+  `website`, and the core build. Update it when an install step changes.
 - BYOI integration is `packages/server/integration/byoi.mjs`, invoked from the
   root with `pnpm test:byoi` after building. It requires a dedicated disposable
   pgvector database via `BYOI_TEST_DATABASE_URL`; it exercises `/v1` HTTP
