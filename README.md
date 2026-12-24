@@ -245,6 +245,7 @@ pnpm build
 
 The local MCP entry point is `packages/mcp/dist/index.js`.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and development guidance.
+Droid Office worktrees install their JavaScript and Python dependencies through [`.droid-office.json`](.droid-office.json).
 
 ## License
 
