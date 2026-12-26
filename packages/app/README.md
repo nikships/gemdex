@@ -11,6 +11,8 @@ and import memories.
 
 Choose **Export** and a destination to save all memories and their attachments as JSONL. The activity bar shows progress and bytes written while you browse. Library edits wait until the backup finishes; other Gemdex clients may need to retry a write. Cancelling or a failed export leaves an existing destination unchanged. On success, choose **Show in Finder** to locate the file.
 
+Choose **Import** to add an export to this library: a JSONL file, a `.zip`, or an unzipped folder. Attachments come along whether they are inline or saved as separate files next to the JSONL. Importing replaces any memory with the same ID and keeps the rest. A memory whose attachment is missing or damaged is reported and left unchanged.
+
 ## Local-only
 
 The app manages the local `~/.gemdex` store on this Mac. Storage and embedding need no API key.

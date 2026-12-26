@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- The macOS app imports a `.zip` or folder export directly, including attachments stored as separate files.
+
 ### Changed
 - The macOS app can filter and ingest a selection of session files, retry failed sessions, and review duplicate memories by group. Bulk deletion acts only on checked memories in visible groups and requires confirmation.
 - Claude Code remains the default for session digestion and duplicate analysis. Settings now also accepts an OpenRouter key and model. Optional auto-ingest processes new activity while the app is open; switching provider or model turns it off.

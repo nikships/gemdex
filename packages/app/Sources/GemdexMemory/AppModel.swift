@@ -439,23 +439,25 @@ final class AppModel: ObservableObject {
         // One import at a time — the Activity Center and toolbar share this gate.
         if activities[.importFile]?.isActive == true { return }
 
-        let batches: [[Any]]
+        upsertActivity(.indeterminate(
+            kind: .importFile, title: "Preparing import…", detail: "Reading \(url.lastPathComponent)", canOpen: false))
+        let source: MemoryImport
         do {
-            // Read + parse + batch off the main thread; the network import runs here.
-            batches = try await Task.detached(priority: .userInitiated) {
-                let text = try String(contentsOf: url, encoding: .utf8)
-                return try Self.batchImportRecords(Self.parseImport(text))
-            }.value
+            // Unzip + read + parse off the main thread; the network import runs here.
+            source = try await Task.detached(priority: .userInitiated) { try MemoryImport(opening: url) }.value
         } catch {
+            activities[.importFile] = nil
             importAlert = ImportAlert(title: "Import failed", message: error.localizedDescription)
             setStatus("Import failed: \(error.localizedDescription)", isError: true)
             return
         }
+        let batches = source.batches
         let total = batches.reduce(0) { $0 + $1.count }
         guard total > 0 else {
+            activities[.importFile] = nil
             importAlert = ImportAlert(
                 title: "Nothing to import",
-                message: "The selected file doesn't contain any memory records."
+                message: "The export doesn't contain any memory records."
             )
             return
         }
@@ -489,15 +491,21 @@ final class AppModel: ObservableObject {
                 wasCancelled = true
                 break
             }
+            var unsent = 0
             do {
-                let payload = try JSONSerialization.data(withJSONObject: ["records": batch])
-                let result = try await api.importRecords(payload)
-                imported += result.imported
-                failedCount += result.failed ?? 0
-                failureDetails.append(contentsOf: (result.errors ?? []).map(\.error))
+                let payload = try await Task.detached { try source.payload(for: batch) }.value
+                unsent = payload.errors.count
+                failedCount += unsent
+                failureDetails.append(contentsOf: payload.errors)
+                if let body = payload.body {
+                    let result = try await api.importRecords(body)
+                    imported += result.imported
+                    failedCount += result.failed ?? 0
+                    failureDetails.append(contentsOf: (result.errors ?? []).map(\.error))
+                }
             } catch {
-                failedCount += batch.count
-                failureDetails.append("\(batch.count) records: \(error.localizedDescription)")
+                failedCount += batch.count - unsent
+                failureDetails.append("\(batch.count - unsent) records: \(error.localizedDescription)")
             }
             processed += batch.count
             importProgress = ImportProgress(completed: processed, total: total)
@@ -529,18 +537,21 @@ final class AppModel: ObservableObject {
                 message: "Saved \(imported) of \(total) memories before cancel."
             )
         } else if failedCount == 0 {
-            setStatus("Imported \(imported) \(imported == 1 ? "memory" : "memories").")
+            let files = source.attachmentCount
+            let summary = Self.countLabel(imported)
+                + (files > 0 ? " and \(files) \(files == 1 ? "attachment" : "attachments")" : "")
+            setStatus("Imported \(summary).")
             finishActivity(
                 kind: .importFile,
                 phase: .completed,
                 title: "Import complete",
-                detail: "\(imported) \(imported == 1 ? "memory" : "memories") saved",
+                detail: "\(summary) saved",
                 completed: total,
                 total: total
             )
             importAlert = ImportAlert(
                 title: "Import complete",
-                message: "Imported \(imported) \(imported == 1 ? "memory" : "memories")."
+                message: "Imported \(summary)."
             )
         } else {
             let sample = failureDetails.prefix(3).joined(separator: "\n")
@@ -558,48 +569,6 @@ final class AppModel: ObservableObject {
                 title: imported > 0 ? "Import partially complete" : "Import failed",
                 message: "Imported \(imported) of \(total) memories; \(failedCount) failed.\n\n\(sample)"
             )
-        }
-    }
-
-    /// Split parsed records into POST-sized batches so a large import reports
-    /// real progress and a single failure can't sink the whole file. Batches
-    /// cap at a record count or a serialized byte budget, whichever comes
-    /// first (kept well under the sidecar's 100 MiB import body limit).
-    /// Pure + nonisolated so it can run on a detached background task.
-    nonisolated private static func batchImportRecords(_ records: [Any]) throws -> [[Any]] {
-        let recordLimit = 25
-        let byteLimit = 24 * 1024 * 1024
-        var batches: [[Any]] = []
-        var current: [Any] = []
-        var currentBytes = 0
-        for record in records {
-            let recordBytes = try JSONSerialization.data(withJSONObject: record).count
-            if !current.isEmpty && (current.count >= recordLimit || currentBytes + recordBytes > byteLimit) {
-                batches.append(current)
-                current = []
-                currentBytes = 0
-            }
-            current.append(record)
-            currentBytes += recordBytes
-        }
-        if !current.isEmpty { batches.append(current) }
-        return batches
-    }
-
-    /// Accept either a JSON array or JSONL (one record per line). Pure +
-    /// nonisolated so it can run on a detached background task.
-    nonisolated private static func parseImport(_ text: String) throws -> [Any] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return [] }
-        if trimmed.hasPrefix("[") {
-            return (try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [Any]) ?? []
-        }
-        return try trimmed.split(separator: "\n").compactMap { line -> Any? in
-            // Trim newlines too so Windows CRLF (\r\n) files don't leave a
-            // trailing \r that breaks JSON parsing.
-            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty else { return nil }
-            return try JSONSerialization.jsonObject(with: Data(t.utf8))
         }
     }
 
