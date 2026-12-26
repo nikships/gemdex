@@ -91,7 +91,7 @@ struct MainView: View {
             .disabled(model.importIsActive)
             .help(model.importIsActive
                   ? "Import in progress — cancel from the activity bar"
-                  : "Import memories from a JSON/JSONL file")
+                  : "Import a Gemdex export (.zip, folder, or JSONL) with its attachments")
             Button { model.openNew() } label: {
                 Label("New Memory", systemImage: "plus")
             }
@@ -163,8 +163,10 @@ struct MainView: View {
     private func importMemories() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.json, UTType(filenameExtension: "jsonl") ?? .json, .plainText]
+        panel.canChooseDirectories = true
+        panel.message = "Choose a Gemdex export: a .zip, its unzipped folder, or a JSONL file"
+        panel.prompt = "Import"
+        panel.allowedContentTypes = [.zip, .json, UTType(filenameExtension: "jsonl") ?? .json, .plainText]
         if panel.runModal() == .OK, let url = panel.url {
             Task { await model.importFile(url) }
         }

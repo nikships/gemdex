@@ -264,7 +264,7 @@ actor APIClient {
     @discardableResult
     func importRecords(_ jsonData: Data) async throws -> ImportResult {
         // jsonData is the raw `{ "records": [...] }` payload built by the caller.
-        let (data, _) = try await send(makeRequest("POST", "/import", body: jsonData))
+        let (data, _) = try await send(makeRequest("POST", "/import", body: jsonData), longRunning: true)
         return try decode(ImportResult.self, from: data)
     }
 

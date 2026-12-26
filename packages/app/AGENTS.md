@@ -39,6 +39,9 @@ lint rules (`??` over `||`, no `eslint-disable`) do **not** apply.
 - `Services/SidecarManager.swift` — Node child-process lifecycle, launch-mode
   state machine, handshake parsing (the most complex file — see below).
 - `Services/APIClient.swift` — `actor`; async localhost HTTP/JSON client.
+- `Services/MemoryImport.swift` — opens a `.zip`, folder, or JSON/JSONL export,
+  inlines attachments referenced by a relative `file` path (contained to the
+  export, checksum-verified when `sha256` is present), and builds import batches.
 - `Services/UpdaterController.swift` — Sparkle wrapper; real updater only under
   `#if SPARKLE_ENABLED`, otherwise a no-op that disables the menu item.
 - `Views/*` — per-screen SwiftUI: `RootView` (screen switch), `MainView`,
@@ -186,6 +189,8 @@ cancelled. Terminal chips auto-dismiss after ~12s except export, whose result
 and Finder action remain until dismissed. Export copies the counted JSONL stream
 to a same-volume temporary file and validates completion before replacing the
 destination. Cancellation or a broken stream must preserve an existing file.
+Import replaces memories by ID, so never send a record whose attachment could
+not be read: report it as failed instead.
 
 ## Build note
 
