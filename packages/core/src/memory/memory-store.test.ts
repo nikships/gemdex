@@ -332,6 +332,27 @@ describe('MemoryStore', () => {
         expect({ ...migrated, vector: Array.from(migrated.vector) }).toEqual({ ...titled, vector: Array.from(titled.vector) });
     });
 
+    it('keeps an edit made while titles are being re-embedded', async () => {
+        const saved = await store.save({ title: 'Old title', content: 'old-body' });
+        const fields = ['id', 'vector', 'content', 'relativePath', 'startLine', 'endLine', 'fileExtension', 'metadata'];
+        const [row] = await db.query(LOCAL_TEXT_COLLECTION, '', fields);
+        await db.upsertHybrid(LOCAL_TEXT_COLLECTION, [
+            { ...row, vector: Array.from(row.vector), metadata: JSON.parse(row.metadata), fileExtension: '' } as VectorDocument,
+        ]);
+        const embedding = new FakeEmbedding();
+        const embedDocuments = embedding.embedDocuments.bind(embedding);
+        jest.spyOn(embedding, 'embedDocuments').mockImplementationOnce(async (documents) => {
+            await store.update(saved.id, { title: 'New title', content: 'new-body' });
+            return embedDocuments(documents);
+        });
+        const migrating = new MemoryStore({
+            embedding, vectorDatabase: db, blobStore: new FileBlobStore(path.join(tmpDir, 'blobs')),
+        });
+        await migrating.migrateLegacy();
+        expect(await store.get(saved.id)).toMatchObject({ title: 'New title', content: 'new-body' });
+        expect(await db.query(LOCAL_TEXT_COLLECTION, '', ['id'])).toHaveLength(1);
+    });
+
     it('recall uses embedQuery for the query text', async () => {
         const embedding = new FakeEmbedding();
         const queryStore = new MemoryStore({

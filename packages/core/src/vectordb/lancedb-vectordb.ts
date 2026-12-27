@@ -27,6 +27,22 @@ const DEFAULT_RRF_K = 60;
 
 /** Tail of the in-process writer queue per lock path (shared across instances on one store). */
 const processWriteQueues = new Map<string, Promise<void>>();
+let shuttingDown = false;
+/** Long enough to outlast an ordinary save or migration commit in another process. */
+const LOCK_WAIT_MS = 3000;
+
+/**
+ * Call before process.exit(), which skips the async cleanup that releases the
+ * write lock and would leave every later writer locked out. Refuses new writes
+ * and gives the active one up to `timeoutMs` to finish.
+ */
+export async function drainMemoryWrites(timeoutMs = 2000): Promise<void> {
+    shuttingDown = true;
+    await Promise.race([
+        Promise.all(processWriteQueues.values()),
+        new Promise(resolve => setTimeout(resolve, timeoutMs)),
+    ]);
+}
 
 // LanceDB's SQL parser (DataFusion) lowercases unquoted identifiers, so a
 // filter like `relativePath == 'x'` fails with "No field named relativepath".
@@ -99,17 +115,25 @@ export class LanceDBVectorDatabase implements VectorDatabase {
         // won't run. A backup has no partial writes to protect. Acquire and arm
         // its exit cleanup in one JS turn, and disarm before the next owner.
         const releaseBackup = () => fs.rmdirSync(lock);
-        try {
-            if (readOnlyBackup) {
-                fs.mkdirSync(lock);
-                process.once('exit', releaseBackup);
-            } else {
-                await fs.promises.mkdir(lock);
+        const deadline = Date.now() + LOCK_WAIT_MS;
+        for (;;) {
+            if (shuttingDown) throw new Error('Gemdex is shutting down');
+            try {
+                if (readOnlyBackup) {
+                    fs.mkdirSync(lock);
+                    process.once('exit', releaseBackup);
+                } else {
+                    await fs.promises.mkdir(lock);
+                }
+                break;
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+                if (Date.now() >= deadline) {
+                    throw new Error(`Memory store is busy with another write or migration. Retry after it finishes. ` +
+                        `If a writer crashed, stop all Gemdex processes before removing ${lock}.`);
+                }
             }
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-            throw new Error(`Memory store is busy with another write or migration. Retry after it finishes. ` +
-                `If a writer crashed, stop all Gemdex processes before removing ${lock}.`);
+            await new Promise(resolve => setTimeout(resolve, 50));
         }
         // Never steal an aged lock: model downloads/embedding can take arbitrarily
         // long. A crash requires explicit recovery rather than risking two writers.

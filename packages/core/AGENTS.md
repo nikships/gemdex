@@ -42,6 +42,8 @@
   LanceDB mutations lock before snapshots. Tables and blobs have no shared
   crash-atomic transaction; rollback attempts are not a transaction guarantee.
   Stop writers before manually removing a stale lock.
+  Writers wait up to 3s for the lock. Call `drainMemoryWrites` before `process.exit()`,
+  or an active write leaves the lock behind.
 - Embed before deleting existing rows/blobs. Reject empty input before any
   destructive overwrite. Preserve this ordering on save/update/import.
 - Full parent metadata is duplicated in every row. Rewrite all parent rows
@@ -75,7 +77,7 @@
 - Text chunks are embedded through `Embedding.embedDocuments` with the memory title
   (`title: {title} | text: {chunk}`). `fileExtension` is `titled` on those rows; other
   text rows count in `migrationStatus` without blocking recall or hygiene, and
-  `migrateLegacy` re-embeds them in short per-batch locks. Media rows carry no title.
+  `migrateLegacy` re-embeds them outside the write lock, then commits unchanged rows per batch. Media rows carry no title.
 - BM25 text omits titles. `memory/title-match.ts` scores them at
   query time from parent metadata (server: the documents table) and adds that to
   the RRF score, so a body that never names its subject is still found. The best

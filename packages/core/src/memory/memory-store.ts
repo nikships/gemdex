@@ -62,7 +62,7 @@ const EMBED_BATCH_SIZE = 16;
  * searchable and are re-embedded by {@link MemoryStore.migrateLegacy}.
  */
 const TITLED_VECTOR = 'titled';
-/** Parents re-embedded per write lock, so other writers are not shut out for the whole run. */
+/** Parents re-embedded per commit. */
 const TITLE_REFRESH_PARENTS = 32;
 /**
  * Save-time similar-memory detection: how many ANN candidates to pull for
@@ -813,7 +813,10 @@ export class MemoryStore {
 
     /** One row per parent, carrying the shared metadata that holds its title. */
     private async loadTitleRows(): Promise<Map<string, VectorDocument>> {
-        const rows = await this.db.query(this.collectionName, '', ['id', 'relativePath', 'metadata']);
+        // Every row repeats the full body in its metadata. First chunks plus media
+        // rows cover every parent without reading that copy once per chunk.
+        const rows = await this.db.query(
+            this.collectionName, "startLine == 0 OR id LIKE '%::att::%'", ['id', 'relativePath', 'metadata']);
         const byParent = new Map<string, VectorDocument>();
         for (const row of rows) {
             const parentId = row.relativePath as string;
@@ -1233,20 +1236,29 @@ export class MemoryStore {
         for (let i = 0; i < parentIds.length; i += TITLE_REFRESH_PARENTS) {
             const batch = parentIds.slice(i, i + TITLE_REFRESH_PARENTS);
             const filter = `relativePath IN (${batch.map(id => `'${MemoryStore.escapeLiteral(id)}'`).join(',')})`;
+            const readUntitled = async () => (await this.db.query(this.collectionName, filter,
+                ['id', 'content', 'relativePath', 'startLine', 'endLine', 'fileExtension', 'metadata']))
+                .filter(row => row.fileExtension !== TITLED_VECTOR && !row.id.startsWith(`${row.relativePath}::att::`))
+                .map(row => ({ ...row, metadata: this.parseMetadata(row.metadata) }) as Omit<VectorDocument, 'vector'>);
+            const vectorKey = (row: Omit<VectorDocument, 'vector'>) =>
+                JSON.stringify([row.relativePath, row.id, this.rowToParentMeta(row.metadata).title, row.content]);
+
+            const rows = await readUntitled();
+            const vectors = await this.embedChunks(rows.map(row => ({
+                title: this.rowToParentMeta(row.metadata).title, text: row.content,
+            })));
+            const byKey = new Map(rows.map((row, index) => [vectorKey(row), vectors[index].vector]));
+            // Other processes cannot save while the lock is held, so embed outside
+            // it and write only rows that nobody edited or deleted meanwhile.
             await this.withWriteLock(async () => {
-                // Read inside the lock: a memory may have been edited or deleted since the scan.
-                const rows = (await this.db.query(this.collectionName, filter,
-                    ['id', 'content', 'relativePath', 'startLine', 'endLine', 'fileExtension', 'metadata']))
-                    .filter(row => row.fileExtension !== TITLED_VECTOR && !row.id.startsWith(`${row.relativePath}::att::`))
-                    .map(row => ({ ...row, metadata: this.parseMetadata(row.metadata) }) as Omit<VectorDocument, 'vector'>);
-                if (!rows.length) return;
-                const vectors = await this.embedChunks(rows.map(row => ({
-                    title: this.rowToParentMeta(row.metadata).title, text: row.content,
-                })));
-                await this.db.upsertHybrid!(this.collectionName, rows.map((row, index) => ({
-                    id: row.id, content: row.content, relativePath: row.relativePath, vector: vectors[index].vector,
-                    startLine: row.startLine, endLine: row.endLine, fileExtension: TITLED_VECTOR, metadata: row.metadata,
-                })));
+                const documents = (await readUntitled()).flatMap(row => {
+                    const vector = byKey.get(vectorKey(row));
+                    return vector ? [{
+                        id: row.id, content: row.content, relativePath: row.relativePath, vector,
+                        startLine: row.startLine, endLine: row.endLine, fileExtension: TITLED_VECTOR, metadata: row.metadata,
+                    }] : [];
+                });
+                if (documents.length) await this.db.upsertHybrid!(this.collectionName, documents);
             });
             onProgress(Math.min(i + batch.length, parentIds.length));
         }

@@ -45,7 +45,8 @@ export function liteRtCacheDir(root: string): string {
 }
 
 export function liteRtWorkerArgs(root: string): string[] {
-    return ['-B', '-u', '-c', LITERT_WORKER, liteRtModelPath(root), liteRtCacheDir(root)];
+    // Without -I, `-c` would import modules from the caller's working directory.
+    return ['-I', '-B', '-u', '-c', LITERT_WORKER, liteRtModelPath(root), liteRtCacheDir(root)];
 }
 
 export function assertLiteRtPlatform(): void {
