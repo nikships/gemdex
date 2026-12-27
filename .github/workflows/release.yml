@@ -76,6 +76,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # npm trusted publishing: each package on npmjs.com trusts this repo and this
+      # workflow filename, so renaming the file breaks publishing.
+      id-token: write
     steps:
       - name: Checkout bumped commit
         uses: actions/checkout@v4
@@ -90,7 +93,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          # Trusted publishing needs npm >= 11.5.1, which Node 24 bundles.
+          node-version: "24"
           cache: "pnpm"
           registry-url: "https://registry.npmjs.org"
 
@@ -101,8 +105,6 @@ jobs:
         run: pnpm build
 
       - name: Publish gemdex-core, gemdex-mcp, gemdex-server
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
           for dir in core mcp server; do
