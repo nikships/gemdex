@@ -75,7 +75,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - **Upgrading an existing BYOI stack** (including one deployed before `deploy/` existed): see [Migrating an existing BYOI stack](docs/SELF_HOST_DEPLOY.md#migrating-an-existing-byoi-stack). Migrations run at server startup, so a redeploy is the migration.
 
 ### Fixed
-- Search and recall now match memory titles. A memory whose body never mentions its own subject, such as a bare token titled "GitHub PAT", was missing from results; it now ranks first. Existing memories need no migration.
+- Search and recall now match memory titles. A memory whose body never mentions its own subject, such as a bare token titled "GitHub PAT", was missing from results; it now ranks first, with no migration.
+- Results that lead either keyword or semantic matching are no longer buried under memories that match both only weakly.
+- Titles are now part of each memory's embedding, so search also finds them by meaning: "github personal access token" finds "GitHub PAT". Run **Update search…** in the app or `npx gemdex-mcp migrate` once to re-embed existing memories locally (no download). Self-hosted servers run `gemdex-server reembed`, which calls the Gemini API. The default duplicate threshold is now 0.935, to flag about as many pairs as before.
 
 ## [0.3.2] - 2026-06-02
 

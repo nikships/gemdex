@@ -4,7 +4,7 @@ import * as os from 'os';
 import nodeOs from 'os';
 import * as path from 'path';
 import { PDFDocument } from 'pdf-lib';
-import { LanceDBVectorDatabase } from '../vectordb';
+import { LanceDBVectorDatabase, VectorDocument } from '../vectordb';
 import { Embedding, EmbeddingContent, EmbeddingVector } from '../embedding';
 import { LEGACY_BGE_M3_COLLECTION, LEGACY_GEMINI_COLLECTION, LOCAL_TEXT_COLLECTION, MemoryStore } from './memory-store';
 import { LocalMemoryBackend } from './backend';
@@ -313,6 +313,25 @@ describe('MemoryStore', () => {
         }
     });
 
+    it('embeds titles with text, and migrates vectors that older clients wrote without them', async () => {
+        const saved = await store.save({ title: 'Quarterly invoice', content: 'opaque-body' });
+        const fields = [...ROW_FIELDS];
+        const [titled] = await db.query(LOCAL_TEXT_COLLECTION, '', fields);
+        const [untitledVector] = await new FakeEmbedding().embedBatch(['opaque-body']);
+        const row = { ...titled, metadata: JSON.parse(titled.metadata) } as unknown as VectorDocument;
+        expect(Array.from(titled.vector as Iterable<number>)).not.toEqual(untitledVector.vector);
+        await db.upsertHybrid(LOCAL_TEXT_COLLECTION, [{ ...row, vector: untitledVector.vector, fileExtension: '' }]);
+
+        expect(await store.migrationStatus()).toEqual({ legacyMemories: 1, requiresReembedding: false });
+        expect((await store.recall('opaque-body'))[0].id).toBe(saved.id);
+        const progress = jest.fn();
+        await store.migrateLegacy(progress);
+        expect(progress.mock.calls).toEqual([[0, 1], [1, 1]]);
+        expect(await store.migrationStatus()).toEqual({ legacyMemories: 0, requiresReembedding: false });
+        const [migrated] = await db.query(LOCAL_TEXT_COLLECTION, '', fields);
+        expect({ ...migrated, vector: Array.from(migrated.vector) }).toEqual({ ...titled, vector: Array.from(titled.vector) });
+    });
+
     it('recall uses embedQuery for the query text', async () => {
         const embedding = new FakeEmbedding();
         const queryStore = new MemoryStore({
@@ -492,7 +511,7 @@ describe('MemoryStore', () => {
             blobStore: new FileBlobStore(path.join(tmpDir, 'blobs')),
             chunkOptions: { chunkSize: 20, chunkOverlap: 0 },
         });
-        const embed = jest.spyOn(embedding, 'embedContentBatch');
+        const embed = jest.spyOn(embedding, 'embedDocuments');
         const content = 'Large memory paragraph.\n\n'.repeat(300);
         const saved = await chunky.save({ content });
         expect(embed.mock.calls.length).toBeGreaterThan(16);
@@ -1475,7 +1494,7 @@ describe('MemoryStore (legacy collection + migrateLegacy)', () => {
     });
 
     it('re-embeds with the main embedding only and makes recall + hygiene work afterwards', async () => {
-        const embed = jest.spyOn(embedding, 'embedContentBatch');
+        const embed = jest.spyOn(embedding, 'embedDocuments');
         await store.migrateLegacy();
         expect(embed).toHaveBeenCalled();
 
@@ -1608,7 +1627,7 @@ describe('MemoryStore (legacy collection + migrateLegacy)', () => {
         const legacyBefore = await readRows(db, LEGACY_GEMINI_COLLECTION);
         const sortById = (rows: Record<string, any>[]) => [...rows].sort((a, b) => a.id.localeCompare(b.id));
 
-        jest.spyOn(embedding, 'embedContentBatch').mockRejectedValueOnce(new Error('embed failed'));
+        jest.spyOn(embedding, 'embedDocuments').mockRejectedValueOnce(new Error('embed failed'));
         await expect(store.migrateLegacy()).rejects.toThrow('embed failed');
         expect(sortById(await readRows(db, LEGACY_GEMINI_COLLECTION))).toEqual(sortById(legacyBefore));
 
@@ -1632,8 +1651,8 @@ describe('MemoryStore (legacy collection + migrateLegacy)', () => {
         let entered!: () => void;
         const gate = new Promise<void>((resolve) => { release = resolve; });
         const started = new Promise<void>((resolve) => { entered = resolve; });
-        const embed = embedding.embedContentBatch.bind(embedding);
-        jest.spyOn(embedding, 'embedContentBatch').mockImplementationOnce(async (contents) => {
+        const embed = embedding.embedDocuments.bind(embedding);
+        jest.spyOn(embedding, 'embedDocuments').mockImplementationOnce(async (contents) => {
             entered();
             await gate;
             return embed(contents);

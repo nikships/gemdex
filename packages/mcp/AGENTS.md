@@ -42,7 +42,7 @@ release. Its writes use temporary files and user-only permissions.
   changing the installer.
 - All seven tools remain discoverable before installation and return setup
   guidance without running handlers. Subsequent calls can see installation.
-- On rollback from v1.0.53 reuse the full v1.0.52 install if present. `migrate` also repairs missing media rows in the current index using retained blobs. Expose the distinct affected parent count as `legacyMemories`; `requiresReembedding` is true only for incompatible older indexes. Do not block text search or hygiene for media-only repair.
+- On rollback from v1.0.53 reuse the full v1.0.52 install if present. `migrate` also repairs missing media rows in the current index using retained blobs, and re-embeds text rows whose vectors omit the title. Expose the distinct affected parent count as `legacyMemories`; `requiresReembedding` is true only for incompatible older indexes. Do not block text search or hygiene for either repair.
 - **Upgrade from earlier releases:** `npx gemdex-mcp migrate` re-embeds the
   legacy `memories_mlx_bge_m3_8bit` (BGE-M3) and `memories` (Gemini) tables into
   `memories_mlx_embeddinggemma2_8bit`. Install the full runtime first if missing; install does not migrate.

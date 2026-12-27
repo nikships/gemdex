@@ -1223,7 +1223,7 @@ final class AppModel: ObservableObject {
     }
 
     var restoreActionTitle: String {
-        embeddingStatus?.requiresReembedding == false ? "Restore media search" : "Restore search"
+        embeddingStatus?.requiresReembedding == false ? "Update search" : "Restore search"
     }
 
     func setStatus(_ text: String, isError: Bool = false) {

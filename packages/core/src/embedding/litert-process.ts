@@ -5,8 +5,8 @@ export const LITERT_DIMENSION = 768;
 /** Retrieval prompt selector: queries and stored documents use distinct EmbeddingGemma 2 prefixes. */
 export type LiteRtEmbeddingKind = 'query' | 'document';
 
-/** One worker input: text, or a media file path. */
-export type LiteRtInput = { text: string } | { path: string; mimeType: string };
+/** One worker input: text (with its title when stored), or a media file path. */
+export type LiteRtInput = { text: string; title?: string } | { path: string; mimeType: string };
 
 /** Persistent LiteRT-LM Apple Neural Engine worker over stdin/stdout JSONL. */
 export class LiteRtProcess {

@@ -13,6 +13,19 @@ export type EmbeddingContent = string | {
     inlineData: InlineEmbeddingData;
 };
 
+/** Stored text plus the title of the memory it belongs to. */
+export interface EmbeddingDocument {
+    title: string;
+    text: string;
+}
+
+const MAX_TITLE_LENGTH = 300;
+
+/** One bounded line, or `none`, the models' documented value for a missing title. */
+export function documentTitle(title: string): string {
+    return title.replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE_LENGTH).trimEnd() || 'none';
+}
+
 /**
  * Abstract base class for embedding implementations
  */
@@ -75,6 +88,15 @@ export abstract class Embedding {
      * @returns Embedding vector array
      */
     abstract embedBatch(texts: string[]): Promise<EmbeddingVector[]>;
+
+    /**
+     * Embed stored text together with its title, so a passage that never names
+     * its own subject still lands near queries about it. The prompt is the
+     * document format EmbeddingGemma 2 and Gemini Embedding 2 are trained on.
+     */
+    embedDocuments(documents: EmbeddingDocument[]): Promise<EmbeddingVector[]> {
+        return this.embedBatch(documents.map(({ title, text }) => `title: ${documentTitle(title)} | text: ${text}`));
+    }
 
     /**
      * Generate embedding vectors for text or inline binary media.

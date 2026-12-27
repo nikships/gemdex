@@ -1,4 +1,4 @@
-/** Embedded so tsc/npm packaging needs no Python asset-copy step. */
+/** Passed to `python -c`, so it updates with the package instead of the installed runtime. */
 export const LITERT_WORKER = String.raw`
 import os, sys, json, math
 
@@ -17,7 +17,7 @@ os.makedirs(cache_dir, exist_ok=True)
 
 PREFIX = {
     'query': 'task: search result | query: ',
-    'document': 'title: none | text: ',
+    'document': 'title: {title} | text: ',
 }
 
 dispatch_dir = str(coreai_sdk.get_dispatch_lib_dir())
@@ -27,7 +27,10 @@ def embed_one(engine, kind, item):
         text = item['text']
         if not isinstance(text, str):
             raise ValueError('Invalid text input')
-        prompt = PREFIX[kind] + text.strip()
+        title = item.get('title', 'none')
+        if not isinstance(title, str):
+            raise ValueError('Invalid title input')
+        prompt = PREFIX[kind].replace('{title}', title) + text.strip()
         vec = list(engine.compute_embedding(prompt).embedding)
     else:
         path, mime = item.get('path'), item.get('mimeType')

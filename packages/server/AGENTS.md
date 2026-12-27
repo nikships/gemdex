@@ -118,6 +118,11 @@ because `pg-mem` (tests) **cannot parse pgvector's `<=>` operator**. `IN (...)`
 clauses use expanded scalar placeholders rather than `= ANY($1)` for the same
 pg-mem-compatibility reason.
 
+Text chunks are embedded with their memory title (`embedDocuments`), queries with
+`embedQuery`. `title_embedded` marks those chunks. `gemdex-server reembed`
+(`embedTitles`) upgrades older ones; it is explicit because it calls the Gemini
+API, and startup only logs how many remain.
+
 ## Migrations (`postgres-migrations.ts`, `migrateDatabase`)
 
 Migrations are versioned entries in `MIGRATIONS`, applied inside one

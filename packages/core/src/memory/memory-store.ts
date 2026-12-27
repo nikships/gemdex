@@ -1,5 +1,5 @@
 import * as crypto from 'crypto';
-import { Embedding, EmbeddingVector } from '../embedding';
+import { Embedding, EmbeddingDocument, EmbeddingVector } from '../embedding';
 import {
     VectorDatabase,
     VectorDocument,
@@ -7,6 +7,7 @@ import {
     HybridSearchResult,
 } from '../vectordb';
 import { envManager } from '../utils/env-manager';
+import { RECALL_RRF_K } from '../utils/ranking';
 import { DEFAULT_HYGIENE_THRESHOLD, normalizedCentroid, cosine } from '../utils/centroid';
 import { chunkMemory, deriveTitle, ChunkOptions } from './chunker';
 import { scoreTitleMatches } from './title-match';
@@ -53,10 +54,16 @@ export const LEGACY_BGE_M3_COLLECTION = 'memories_mlx_bge_m3_8bit';
 export const LEGACY_GEMINI_COLLECTION = 'memories';
 const DEFAULT_PREVIEW_LENGTH = 200;
 const LIST_FETCH_LIMIT = 100000;
-/** Reciprocal Rank Fusion constant for the hybrid (dense + BM25) text path. */
-const RECALL_RRF_K = 100;
 /** Texts per embedding request; the LiteRT worker caps a batch at 32. */
 const EMBED_BATCH_SIZE = 16;
+/**
+ * Marks a text row whose vector includes the memory title. Rows without it,
+ * including ones older clients keep writing to the shared table, stay
+ * searchable and are re-embedded by {@link MemoryStore.migrateLegacy}.
+ */
+const TITLED_VECTOR = 'titled';
+/** Parents re-embedded per write lock, so other writers are not shut out for the whole run. */
+const TITLE_REFRESH_PARENTS = 32;
 /**
  * Save-time similar-memory detection: how many ANN candidates to pull for
  * discovery (cheap, approximate — only used to shortlist parent ids) and how
@@ -79,7 +86,7 @@ const SIMILAR_MAX_RESULTS = 3;
  *   relativePath  -> parentId        (filterable: get / list / delete grouping)
  *   startLine     -> chunk/attachment index
  *   endLine       -> chunk/attachment count
- *   fileExtension -> "" (unused)
+ *   fileExtension -> TITLED_VECTOR on text rows embedded with their title, else ""
  *   metadata.json -> { title, fullContent, createdAt, updatedAt, attachments }
  *
  * Recall ranks chunks then resolves + dedupes back to whole parent memories,
@@ -280,7 +287,7 @@ export class MemoryStore {
             relativePath: parentId,
             startLine: index,
             endLine: chunks.length,
-            fileExtension: '',
+            fileExtension: TITLED_VECTOR,
             metadata: record,
         }));
     }
@@ -351,12 +358,12 @@ export class MemoryStore {
         return vectors;
     }
 
-    private async embedChunks(chunks: string[]): Promise<EmbeddingVector[]> {
+    private async embedChunks(chunks: EmbeddingDocument[]): Promise<EmbeddingVector[]> {
         // A large parent can contain thousands of chunks. Keep each request
         // bounded without imposing the provider's batch cap on parents.
         const vectors: EmbeddingVector[] = [];
         for (let offset = 0; offset < chunks.length; offset += EMBED_BATCH_SIZE) {
-            vectors.push(...await this.embedding.embedContentBatch(chunks.slice(offset, offset + EMBED_BATCH_SIZE)));
+            vectors.push(...await this.embedding.embedDocuments(chunks.slice(offset, offset + EMBED_BATCH_SIZE)));
         }
         return vectors;
     }
@@ -501,7 +508,7 @@ export class MemoryStore {
         // A memory with no text and no embedded media still needs one row for
         // get/list/delete grouping — index the title only, never a file body.
         if (chunks.length === 0 && mediaVectors.length === 0) chunks = [title];
-        const chunkVectors = await this.embedChunks(chunks);
+        const chunkVectors = await this.embedChunks(chunks.map(chunk => ({ title, text: chunk })));
         await this.ensureCollection();
 
         // Keep a rollback snapshot when the prior rows may live in a legacy
@@ -845,20 +852,28 @@ export class MemoryStore {
         return ranked.sort((a, b) => b.score - a.score);
     }
 
-    private async migrationParents(): Promise<{ parents: Set<string>; requiresReembedding: boolean }> {
+    private async migrationParents(): Promise<{
+        /** Every parent needing work. */
+        parents: Set<string>;
+        /** The subset whose only problem is text vectors that omit the title. */
+        untitled: Set<string>;
+        requiresReembedding: boolean;
+    }> {
         const parents = new Set<string>();
+        const untitled = new Set<string>();
         for (const legacy of this.legacyCollectionNames) {
             if (!await this.db.hasCollection(legacy)) continue;
             const rows = await this.db.query(legacy, '', ['relativePath']);
             for (const row of rows) if (row.relativePath) parents.add(row.relativePath as string);
         }
         const requiresReembedding = parents.size > 0;
-        if (this.embedding.isMultimodal() && await this.db.hasCollection(this.collectionName)) {
+        if (await this.db.hasCollection(this.collectionName)) {
             // fullContent is duplicated in every chunk's metadata. Scan only keys,
             // then inspect one representative per parent, even for partial parents
             // lacking ::0. Don't load vectors, chunk text or blobs for status.
             const current = new Map<string, { representative: string; mediaIds: Set<string> }>();
-            for (const { id, relativePath } of await this.db.query(this.collectionName, '', ['id', 'relativePath'])) {
+            for (const { id, relativePath, fileExtension } of await this.db.query(
+                this.collectionName, '', ['id', 'relativePath', 'fileExtension'])) {
                 if (parents.has(relativePath)) continue; // already counted in an old space
                 let parent = current.get(relativePath);
                 if (!parent) {
@@ -866,10 +881,13 @@ export class MemoryStore {
                     current.set(relativePath, parent);
                 }
                 if (id.startsWith(`${relativePath}::att::`)) parent.mediaIds.add(id);
+                else if (fileExtension !== TITLED_VECTOR) untitled.add(relativePath);
             }
             // Filter on keys alone: Lance can fetch metadata *after* the ID scan.
             // Filtering on JSON text would instead read every duplicated body.
-            const ids = [...new Set(Array.from(current.values(), p => p.representative))];
+            const ids = this.embedding.isMultimodal()
+                ? [...new Set(Array.from(current.values(), p => p.representative))]
+                : [];
             const batchSize = 64;
             for (let i = 0; i < ids.length; i += batchSize) {
                 const batch = ids.slice(i, i + batchSize).map(id => `'${MemoryStore.escapeLiteral(id)}'`);
@@ -884,10 +902,12 @@ export class MemoryStore {
                 }
             }
         }
-        return { parents, requiresReembedding };
+        for (const parentId of parents) untitled.delete(parentId);
+        for (const parentId of untitled) parents.add(parentId);
+        return { parents, untitled, requiresReembedding };
     }
 
-    /** Distinct parents needing work; only incompatible older spaces block recall. */
+    /** Distinct parents needing work, including untitled text vectors; only incompatible older spaces block recall. */
     async migrationStatus(): Promise<{ legacyMemories: number; requiresReembedding: boolean }> {
         const { parents, requiresReembedding } = await this.migrationParents();
         return { legacyMemories: parents.size, requiresReembedding };
@@ -1193,21 +1213,52 @@ export class MemoryStore {
     /**
      * Fill missing media rows in the current index and migrate incompatible old
      * indexes. Keep existing destination rows (including text-only title rows).
-     * Never rewrite blobs. Retire a parent's old rows only once its destination
+     * Re-embed text rows whose vectors predate titles. Never rewrite blobs. Retire a parent's old rows only once its destination
      * rows are complete, so a failed blob read, embed or delete is retryable.
      */
     async migrateLegacy(onProgress?: (completed: number, total: number) => void): Promise<void> {
         if (!this.db.withMemoryWriteLock) throw new Error('Migration requires cross-process write locking');
-        return this.withWriteLock(() => this.migrateLegacyUnlocked(onProgress));
+        if (!this.db.upsertHybrid) throw new Error('Migration requires atomic vector upsert support');
+        const { untitled, completed, total, failures } =
+            await this.withWriteLock(() => this.migrateLegacyUnlocked(onProgress));
+        await this.refreshUntitledRows([...untitled], (count) => onProgress?.(completed + count, total));
+        if (failures.length) {
+            const noun = failures.length === 1 ? 'attachment' : 'attachments';
+            throw new Error(`Could not restore ${failures.length} media ${noun}. Restore missing or damaged originals ` +
+                `from backup if needed, then retry. ${failures.slice(0, 3).join('; ')}`);
+        }
     }
 
-    private async migrateLegacyUnlocked(onProgress?: (completed: number, total: number) => void): Promise<void> {
-        if (!this.db.upsertHybrid) throw new Error('Migration requires atomic vector upsert support');
+    private async refreshUntitledRows(parentIds: string[], onProgress: (completed: number) => void): Promise<void> {
+        for (let i = 0; i < parentIds.length; i += TITLE_REFRESH_PARENTS) {
+            const batch = parentIds.slice(i, i + TITLE_REFRESH_PARENTS);
+            const filter = `relativePath IN (${batch.map(id => `'${MemoryStore.escapeLiteral(id)}'`).join(',')})`;
+            await this.withWriteLock(async () => {
+                // Read inside the lock: a memory may have been edited or deleted since the scan.
+                const rows = (await this.db.query(this.collectionName, filter,
+                    ['id', 'content', 'relativePath', 'startLine', 'endLine', 'fileExtension', 'metadata']))
+                    .filter(row => row.fileExtension !== TITLED_VECTOR && !row.id.startsWith(`${row.relativePath}::att::`))
+                    .map(row => ({ ...row, metadata: this.parseMetadata(row.metadata) }) as Omit<VectorDocument, 'vector'>);
+                if (!rows.length) return;
+                const vectors = await this.embedChunks(rows.map(row => ({
+                    title: this.rowToParentMeta(row.metadata).title, text: row.content,
+                })));
+                await this.db.upsertHybrid!(this.collectionName, rows.map((row, index) => ({
+                    id: row.id, content: row.content, relativePath: row.relativePath, vector: vectors[index].vector,
+                    startLine: row.startLine, endLine: row.endLine, fileExtension: TITLED_VECTOR, metadata: row.metadata,
+                })));
+            });
+            onProgress(Math.min(i + batch.length, parentIds.length));
+        }
+    }
+
+    private async migrateLegacyUnlocked(onProgress?: (completed: number, total: number) => void) {
         let completed = 0;
         const failures: string[] = [];
-        const { parents } = await this.migrationParents();
+        const { parents, untitled } = await this.migrationParents();
         onProgress?.(0, parents.size);
         for (const parentId of parents) {
+            if (untitled.has(parentId)) continue;
             const filter = `relativePath == '${MemoryStore.escapeLiteral(parentId)}'`;
             const rows = await this.queryBanks(filter, ['id', 'content', 'startLine', 'endLine', 'fileExtension']);
             // Main first, then old indexes in configured order: the same parent
@@ -1218,26 +1269,29 @@ export class MemoryStore {
             const { documents, errors } = await this.restoreMediaRows(parentId, metadata, existingIds);
             const missing = new Map<string, Record<string, any>>();
             for (const row of rows) {
-                if (!row.id.startsWith(`${parentId}::att::`) && !existingIds.has(row.id) && !missing.has(row.id)) {
+                const pending = row.bank === this.collectionName
+                    ? row.fileExtension !== TITLED_VECTOR
+                    : !existingIds.has(row.id) && !missing.has(row.id);
+                if (pending && !row.id.startsWith(`${parentId}::att::`)) {
                     missing.set(row.id, row);
                 }
             }
             if (!existingIds.size && !missing.size && !documents.length && !errors.length) {
                 // A legacy parent consisting only of unsupported media still needs a row.
                 const id = MemoryStore.chunkRowId(parentId, 0);
-                missing.set(id, { id, content: metadata.title, startLine: 0, endLine: 1, fileExtension: '' });
+                missing.set(id, { id, content: metadata.title, startLine: 0, endLine: 1 });
             }
             const chunks = [...missing.values()];
-            const vectors = await this.embedChunks(chunks.map(r => r.content));
+            const vectors = await this.embedChunks(chunks.map(r => ({ title: this.rowToParentMeta(metadata).title, text: r.content })));
             for (const [i, row] of chunks.entries()) {
                 documents.push({
                     id: row.id, content: row.content, relativePath: parentId, vector: vectors[i].vector,
-                    startLine: row.startLine, endLine: row.endLine, fileExtension: row.fileExtension, metadata,
+                    startLine: row.startLine, endLine: row.endLine, fileExtension: TITLED_VECTOR, metadata,
                 });
             }
             if (documents.length) {
                 await this.ensureCollection();
-                await this.db.upsertHybrid(this.collectionName, documents);
+                await this.db.upsertHybrid!(this.collectionName, documents);
             }
             if (errors.length) {
                 failures.push(...errors);
@@ -1249,11 +1303,7 @@ export class MemoryStore {
             }
             onProgress?.(++completed, parents.size);
         }
-        if (failures.length) {
-            const noun = failures.length === 1 ? 'attachment' : 'attachments';
-            throw new Error(`Could not restore ${failures.length} media ${noun}. Restore missing or damaged originals ` +
-                `from backup if needed, then retry. ${failures.slice(0, 3).join('; ')}`);
-        }
+        return { untitled, completed, total: parents.size, failures };
     }
 
     private missingMediaIndices(parentId: string, stored: StoredAttachment[], existingIds: Set<string>): number[] {

@@ -22,9 +22,11 @@ export const LITERT_PACKAGES = [
     'ai-edge-litert-sdk-apple-coreai-nightly==2.5.0.dev20261216',
 ] as const;
 export const LITERT_INSTALL_ID = createHash('sha256')
-    .update(JSON.stringify([LITERT_MODEL, LITERT_REVISION, LITERT_MODEL_FILE, LITERT_MODEL_SHA256, LITERT_PACKAGES]) + LITERT_WORKER)
+    .update(JSON.stringify([LITERT_MODEL, LITERT_REVISION, LITERT_MODEL_FILE, LITERT_MODEL_SHA256, LITERT_PACKAGES]))
     .digest('hex')
     .slice(0, 16);
+/** Same model and packages, from releases whose install id also hashed the worker source. */
+const COMPATIBLE_INSTALL_IDS = ['7313f8e0b84757f5'];
 
 export function liteRtRoot(homeDir = join(homedir(), '.gemdex')): string {
     return join(homeDir, 'litert');
@@ -43,7 +45,7 @@ export function liteRtCacheDir(root: string): string {
 }
 
 export function liteRtWorkerArgs(root: string): string[] {
-    return ['-B', '-u', join(root, 'worker.py'), liteRtModelPath(root), liteRtCacheDir(root)];
+    return ['-B', '-u', '-c', LITERT_WORKER, liteRtModelPath(root), liteRtCacheDir(root)];
 }
 
 export function assertLiteRtPlatform(): void {
@@ -57,7 +59,8 @@ export function getLiteRtStatus(homeDir?: string): { installed: boolean; model: 
     const path = liteRtRoot(homeDir);
     let installed = false;
     try {
-        installed = readFileSync(join(path, 'installed'), 'utf8') === LITERT_INSTALL_ID;
+        const id = readFileSync(join(path, 'installed'), 'utf8');
+        installed = id === LITERT_INSTALL_ID || COMPATIBLE_INSTALL_IDS.includes(id);
     } catch { /* not installed */ }
     return { installed, model: LITERT_MODEL, dimension: LITERT_DIMENSION, path };
 }
@@ -146,7 +149,6 @@ export async function installLiteRtModel(options: { homeDir?: string; onProgress
             getLiteRtStatus(options.homeDir).installed
             && existsSync(liteRtPython(root))
             && existsSync(liteRtModelPath(root))
-            && existsSync(join(root, 'worker.py'))
             && await digest(liteRtModelPath(root)) === LITERT_MODEL_SHA256
         ) {
             options.onProgress?.('LiteRT Core AI ANE model already installed');
@@ -171,8 +173,6 @@ export async function installLiteRtModel(options: { homeDir?: string; onProgress
 
         options.onProgress?.(`Downloading ${LITERT_MODEL_FILE} (~468 MB)`);
         await downloadModel(LITERT_MODEL_URL, modelPath, LITERT_MODEL_SHA256);
-
-        await writeFile(join(root, 'worker.py'), LITERT_WORKER, { mode: 0o600 });
 
         options.onProgress?.('Specializing model for Apple Neural Engine and running smoke test');
         const worker = new LiteRtProcess(python, liteRtWorkerArgs(root), 300_000);

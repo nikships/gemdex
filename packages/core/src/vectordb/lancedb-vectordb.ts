@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as fs from 'fs';
 import * as lancedb from '@lancedb/lancedb';
 import { Schema, Field, Float32, FixedSizeList, Utf8, Int32 } from 'apache-arrow';
+import { queryTerms, words } from '../utils/ranking';
 import {
     VectorDocument,
     SearchOptions,
@@ -361,13 +362,13 @@ export class LanceDBVectorDatabase implements VectorDatabase {
             });
         });
 
-        // Reciprocal Rank Fusion: score(id) = sum over rankings: 1 / (k + rank)
+        // Reciprocal Rank Fusion: score(id) = sum over rankings: weight / (k + rank)
         const fused = new Map<string, { row: StoredRow; score: number }>();
-        const addRanked = (rows: StoredRow[]) => {
+        const addRanked = (rows: StoredRow[], weight: (row: StoredRow) => number = () => 1) => {
             rows.forEach((row, idx) => {
                 const id = row.id;
                 if (!id) return;
-                const contribution = 1 / (rrfK + idx + 1);
+                const contribution = weight(row) / (rrfK + idx + 1);
                 const prior = fused.get(id);
                 if (prior) {
                     prior.score += contribution;
@@ -377,7 +378,14 @@ export class LanceDBVectorDatabase implements VectorDatabase {
             });
         };
         addRanked(denseRows);
-        addRanked(ftsRows);
+        // BM25 matches any query word, so its best hit may share only a common one.
+        // Trust each hit by the share of query words it contains; stemmed matches
+        // are not literal, so a hit always counts for at least one.
+        const terms = queryTerms(typeof sparseReq?.data === 'string' ? sparseReq.data : '');
+        addRanked(ftsRows, (row) => {
+            const present = new Set(words(row.content));
+            return Math.max(1, terms.filter(term => present.has(term)).length) / Math.max(1, terms.length);
+        });
 
         const sorted = Array.from(fused.values())
             .sort((a, b) => b.score - a.score)

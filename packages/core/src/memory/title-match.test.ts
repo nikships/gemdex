@@ -12,9 +12,13 @@ describe('scoreTitleMatches', () => {
         expect(rank('github pat token', ['GitHub PAT', ...common])).toEqual(['GitHub PAT']);
     });
 
-    it('prefers the title most focused on the query, then whole words over prefixes', () => {
-        expect(rank('pat', ['Path cleanup', 'Rotate the PAT in CI', 'PAT', 'Compatibility']))
-            .toEqual(['PAT', 'Rotate the PAT in CI', 'Path cleanup']);
+    it('prefers the title most focused on the query', () => {
+        expect(rank('pat', ['Rotate the PAT in CI', 'PAT', 'Compatibility'])).toEqual(['PAT', 'Rotate the PAT in CI']);
+    });
+
+    it('completes a half-typed word only when no title has the whole word', () => {
+        expect(rank('github pa', ['GitHub PAT', ...common])).toEqual(['GitHub PAT']);
+        expect(rank('github pat', ['GitHub Paths', 'GitHub PAT', ...common])).toEqual(['GitHub PAT']);
     });
 
     it('scores nothing for a query without words', () => {

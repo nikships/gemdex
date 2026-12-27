@@ -248,13 +248,19 @@ export async function createConfiguredStore(
         if (ownsPool) await pool.end().catch(() => undefined);
         throw error;
     }
-    return new PostgresMemoryBackend({
+    const backend = new PostgresMemoryBackend({
         pool,
         blobStore: createBlobStore(config.blobStore),
         blobStorageProvider: config.blobStore.kind,
         embedding: dependencies.embedding ?? createServerEmbedding(config),
         usePgVectorQueries: dependencies.usePgVectorQueries,
     });
+    const untitled = await backend.countUntitledChunks();
+    if (untitled > 0) {
+        console.error(`[gemdex-server] ${untitled} stored chunks were embedded without their memory title. ` +
+            'Search works; run `gemdex-server reembed` once to let it match on titles by meaning.');
+    }
+    return backend;
 }
 
 /**

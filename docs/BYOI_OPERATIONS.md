@@ -291,6 +291,14 @@ docker compose ps
 curl --fail http://127.0.0.1:8765/v1/health
 ```
 
+Memories embedded before titles were part of the vector stay searchable. Startup
+logs how many chunks remain. Re-embed them once, with the server running or
+stopped. This calls the Gemini API for every remaining chunk and can be resumed:
+
+```sh
+docker compose run --rm gemdex-server node dist/index.js reembed
+```
+
 Startup also applies pending migrations and exits instead of serving a partial
 schema if one fails. Never edit an already-applied migration: checksums are
 verified. A database downgrade is not implied by installing older code; restore

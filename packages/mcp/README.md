@@ -144,7 +144,7 @@ quitting the app releases the backup lock.
 | `GEMDEX_STATS_PATH` | Override `~/.gemdex/stats.json` |
 | `GEMDEX_TRUST_RANKING` | `true` enables outcome-weighted title ranking |
 | `GEMDEX_SIMILAR_ON_SAVE` | `false` disables similarity advisories |
-| `GEMDEX_SIMILAR_THRESHOLD` | Similarity threshold in `(0,1]`, default 0.93 |
+| `GEMDEX_SIMILAR_THRESHOLD` | Similarity threshold in `(0,1]`, default 0.935 |
 
 ## MCP Registry
 

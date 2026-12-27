@@ -205,4 +205,11 @@ CREATE INDEX IF NOT EXISTS gemdex_memory_attachments_memory_idx
     ON gemdex_memory_attachments (memory_id, ordinal);
 `,
     },
+    {
+        version: '004',
+        name: 'title_embedded_chunks',
+        sql: `
+ALTER TABLE gemdex_memory_chunks ADD COLUMN title_embedded BOOLEAN NOT NULL DEFAULT FALSE;
+`,
+    },
 ];

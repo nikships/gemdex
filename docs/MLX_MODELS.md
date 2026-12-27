@@ -59,8 +59,8 @@ the worker asserts it before loading weights:
   `title: none | text: `. `MlxEmbedding.embedQuery` and
   `embedQueryContentBatch` send `kind: "query"`; `embed`/`embedBatch`/
   `embedContentBatch` (save, update, import, migration) send `kind: "document"`.
-  Titles are not put into the document prompt, so title-only edits never need
-  re-embedding.
+  Memory text goes through `embedDocuments`, which fills the title slot
+  (`title: {title} | text: `), so every title edit re-embeds the memory.
 - Media gets the same prompt followed by the modality placeholder
   (`<|image|>`, `<|audio|>` or `<|video|>`), which the processor expands into
   the media tokens. This matches sentence-transformers, which puts the prompt
@@ -91,12 +91,15 @@ MemoryStore indexes it as the BM25 text of that attachment's row.
 
 Centroid cosine scores are higher on EmbeddingGemma 2 than on Gemini/BGE.
 `DEFAULT_HYGIENE_THRESHOLD` (hygiene clustering and save-time similar-memory
-detection) is **0.93**. It was calibrated read-only on 1,463 parents
+detection) is **0.935**. The earlier 0.93 was calibrated read-only on 1,463 parents
 (1.07M pairs) of the same real store the original 0.90 was tuned on: 0.93
 yields the same number of flagged pairs (1,681) as the Gemini baseline at 0.90,
 while 0.90 would flag 5,866 (3.5×). At 0.93, 71% of the baseline's flagged
 pairs are still flagged. `GEMDEX_SIMILAR_THRESHOLD` still overrides
 save-time detection.
+
+Adding titles to the document prompt raised scores slightly. On 1,764 parents of
+that store, 0.935 flags 2,648 pairs, against 2,596 at 0.93 without titles.
 
 ## Runtime and security boundary
 
@@ -146,9 +149,15 @@ loads. The installer does not change settings or index tables.
 
 1. Open the updated app or run `npx gemdex-mcp@latest status`. If the full multimodal runtime from v1.0.52 is still installed, it works immediately; no download is needed. If only the compact runtime is installed, confirm **Install local model** or run `npx gemdex-mcp@latest install`. A fresh full install is about 1.45 GB. Installing the model does not modify the library.
 2. If no index repair is reported, you're done. Installing v1.0.53 alone did not remove search entries. Its optional migration, edits and imports could leave supported media without vectors. The original files remained stored.
-3. If the toolbar offers **Restore media search…**, click it and confirm. It says **Restore search…** if an older index also needs migration. The same action is available in **Settings → Storage & appearance** or as `npx gemdex-mcp@latest migrate`. Gemdex regenerates missing image/audio/video search entries from local files, preserving already-indexed media, text vectors, memory IDs, timestamps, captions and files. Text search stays available if media repair is the only pending work. Rerunning the repair skips completed entries. Nothing is sent to an AI service.
+3. If the toolbar offers **Update search…**, click it and confirm. It says **Restore search…** if an older index also needs migration. The same action is available in **Settings → Storage & appearance** or as `npx gemdex-mcp@latest migrate`. Gemdex regenerates missing image/audio/video search entries from local files, preserving already-indexed media, text vectors, memory IDs, timestamps, captions and files. Text search stays available if media repair is the only pending work. Rerunning the repair skips completed entries. Nothing is sent to an AI service.
 
 Repair is not undelete. It cannot recreate attachment bytes or memories explicitly deleted by a user or another tool. Recover missing originals from a backup rather than overwriting the current library. PDFs and text transcript attachments remain readable files; their bytes are not embedded locally.
+
+**Memories indexed without titles:** vectors from earlier releases cover only the
+body. Search keeps working, and the same **Update search…** action or
+`npx gemdex-mcp migrate` re-embeds them with their titles. It holds the write
+lock for about 32 memories at a time and can be rerun. The installed runtime is
+reused; no download is needed.
 
 **From BGE-M3 or Gemini:** `npx gemdex-mcp migrate` (or **Restore search…** in
 the desktop app) moves parents from every older index into
