@@ -5,6 +5,7 @@ import {
     VectorDocument,
     HybridSearchRequest,
     HybridSearchResult,
+    throwIfShuttingDown,
 } from '../vectordb';
 import { envManager } from '../utils/env-manager';
 import { RECALL_RRF_K } from '../utils/ranking';
@@ -363,6 +364,7 @@ export class MemoryStore {
         // bounded without imposing the provider's batch cap on parents.
         const vectors: EmbeddingVector[] = [];
         for (let offset = 0; offset < chunks.length; offset += EMBED_BATCH_SIZE) {
+            throwIfShuttingDown();
             vectors.push(...await this.embedding.embedDocuments(chunks.slice(offset, offset + EMBED_BATCH_SIZE)));
         }
         return vectors;
@@ -1271,6 +1273,7 @@ export class MemoryStore {
         onProgress?.(0, parents.size);
         for (const parentId of parents) {
             if (untitled.has(parentId)) continue;
+            throwIfShuttingDown();
             const filter = `relativePath == '${MemoryStore.escapeLiteral(parentId)}'`;
             const rows = await this.queryBanks(filter, ['id', 'content', 'startLine', 'endLine', 'fileExtension']);
             // Main first, then old indexes in configured order: the same parent

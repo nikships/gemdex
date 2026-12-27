@@ -406,7 +406,8 @@ async function main() {
 }
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-    process.on(signal, () => {
+    // Once: a second signal ends the process even if a write is stuck.
+    process.once(signal, () => {
         console.error(`Received ${signal}, shutting down gracefully...`);
         void drainMemoryWrites().finally(() => process.exit(0));
     });

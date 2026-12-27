@@ -27,21 +27,25 @@ const DEFAULT_RRF_K = 60;
 
 /** Tail of the in-process writer queue per lock path (shared across instances on one store). */
 const processWriteQueues = new Map<string, Promise<void>>();
-let shuttingDown = false;
+/** Resolves when each write that holds a lock has released it. */
+const activeWrites = new Set<Promise<void>>();
 /** Long enough to outlast an ordinary save or migration commit in another process. */
 const LOCK_WAIT_MS = 3000;
+let shuttingDown = false;
+
+/** Long writes call this between steps, before they change stored rows. */
+export function throwIfShuttingDown(): void {
+    if (shuttingDown) throw new Error('Gemdex is shutting down');
+}
 
 /**
  * Call before process.exit(), which skips the async cleanup that releases the
  * write lock and would leave every later writer locked out. Refuses new writes
- * and gives the active one up to `timeoutMs` to finish.
+ * and waits for the active one to reach its next {@link throwIfShuttingDown} or finish.
  */
-export async function drainMemoryWrites(timeoutMs = 2000): Promise<void> {
+export async function drainMemoryWrites(): Promise<void> {
     shuttingDown = true;
-    await Promise.race([
-        Promise.all(processWriteQueues.values()),
-        new Promise(resolve => setTimeout(resolve, timeoutMs)),
-    ]);
+    await Promise.all(activeWrites);
 }
 
 // LanceDB's SQL parser (DataFusion) lowercases unquoted identifiers, so a
@@ -112,19 +116,19 @@ export class LanceDBVectorDatabase implements VectorDatabase {
 
     private async withDirectoryLock<T>(lock: string, operation: () => Promise<T>, readOnlyBackup: boolean): Promise<T> {
         // The sidecar's SIGTERM handler calls process.exit(); async finally blocks
-        // won't run. A backup has no partial writes to protect. Acquire and arm
-        // its exit cleanup in one JS turn, and disarm before the next owner.
+        // won't run. A backup has no partial writes to protect, so it is released on
+        // exit; a write is drained instead. Acquire and register either in one JS
+        // turn, and disarm before the next owner.
         const releaseBackup = () => fs.rmdirSync(lock);
+        let markReleased = () => {};
+        const released = new Promise<void>(resolve => { markReleased = resolve; });
         const deadline = Date.now() + LOCK_WAIT_MS;
         for (;;) {
-            if (shuttingDown) throw new Error('Gemdex is shutting down');
+            throwIfShuttingDown();
             try {
-                if (readOnlyBackup) {
-                    fs.mkdirSync(lock);
-                    process.once('exit', releaseBackup);
-                } else {
-                    await fs.promises.mkdir(lock);
-                }
+                fs.mkdirSync(lock);
+                if (readOnlyBackup) process.once('exit', releaseBackup);
+                else activeWrites.add(released);
                 break;
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
@@ -145,6 +149,8 @@ export class LanceDBVectorDatabase implements VectorDatabase {
                 releaseBackup();
             } else {
                 await fs.promises.rmdir(lock);
+                activeWrites.delete(released);
+                markReleased();
             }
         }
     }
