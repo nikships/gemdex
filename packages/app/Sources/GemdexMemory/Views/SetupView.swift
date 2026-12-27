@@ -170,7 +170,7 @@ struct EmbeddingModelPanel: View {
 private extension EmbeddingStatus {
     var restorationDetail: String {
         switch requiresReembedding {
-        case false: return "Text search and duplicate scans already work. Index the saved images, audio and video that are missing from media search."
+        case false: return "Search and duplicate scans already work. This lets search match memory titles by meaning, and adds any saved images or audio missing from search."
         case true: return "Some memories use an older index. Update them to enable search and duplicate scans, and index any missing media."
         case nil: return "Update memories from older indexes and index any saved media missing from search."
         }

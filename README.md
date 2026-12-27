@@ -105,7 +105,7 @@ Stats live in a separate ledger (`~/.gemdex/stats.json` by default).
 otherwise ranking is relevance-only.
 
 Local saves include an advisory when existing memories are similar, using
-already-computed vectors and centroid similarity (default threshold 0.93).
+already-computed vectors and centroid similarity (default threshold 0.935).
 The advisory does not block the save. Configure it with
 `GEMDEX_SIMILAR_ON_SAVE` and `GEMDEX_SIMILAR_THRESHOLD`.
 

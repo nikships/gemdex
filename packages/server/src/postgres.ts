@@ -18,7 +18,9 @@ import {
     MemoryExportRecord,
     MemoryRecallResult,
     MemorySummary,
+    RECALL_RRF_K,
     SaveMemoryInput,
+    scoreTitleMatches,
     UpdateMemoryInput,
     validateAttachments,
 } from 'gemdex-core';
@@ -158,6 +160,9 @@ export function createPostgresPool(config: PoolConfig | string): DatabasePool {
     return new Pool(typeof config === 'string' ? { connectionString: config } : config) as DatabasePool;
 }
 
+/** The Gemini API accepts at most 100 inputs per embedding request. */
+const TITLE_EMBED_BATCH = 100;
+
 function timestampToMs(value: Date | string | number): number {
     if (value instanceof Date) return value.getTime();
     if (typeof value === 'number') return value;
@@ -209,7 +214,7 @@ function lexicalScore(content: string, query: string): number {
     return terms.reduce((score, term) => score + (haystack.includes(term) ? 1 : 0), 0) / terms.length;
 }
 
-function fuseRanks(branches: RankedChunk[][], k = 100): Map<string, number> {
+function fuseRanks(branches: RankedChunk[][], k = RECALL_RRF_K): Map<string, number> {
     const scores = new Map<string, number>();
     for (const branch of branches) {
         branch.forEach((chunk, index) => {
@@ -336,7 +341,7 @@ export class PostgresMemoryBackend implements MemoryBackend {
 
         if (trimmed.length > 0) {
             if (this.embedding) {
-                const vector = await this.embedding.embed(trimmed);
+                const vector = await this.embedding.embedQuery(trimmed);
                 branches.push(await this.denseRank(vector.vector, chunkLimit));
             }
             branches.push(await this.fullTextRank(trimmed, chunkLimit));
@@ -369,6 +374,15 @@ export class PostgresMemoryBackend implements MemoryBackend {
                 if (score > (parentScores.get(chunk.memoryId) ?? 0)) {
                     parentScores.set(chunk.memoryId, score);
                 }
+            }
+        }
+        if (trimmed.length > 0) {
+            const documents = await this.pool.query<{ id: string; title: string }>(
+                'SELECT id, title FROM gemdex_memory_documents',
+            );
+            const titles = new Map(documents.rows.map((row) => [row.id, row.title]));
+            for (const [id, score] of scoreTitleMatches(trimmed, titles)) {
+                parentScores.set(id, (parentScores.get(id) ?? 0) + score);
             }
         }
         const rankedParents = Array.from(parentScores.entries())
@@ -546,6 +560,46 @@ export class PostgresMemoryBackend implements MemoryBackend {
         };
     }
 
+    /** Text chunks whose vector was computed without the memory title. */
+    async countUntitledChunks(): Promise<number> {
+        const result = await this.pool.query<{ count: string | number }>(
+            "SELECT count(*) AS count FROM gemdex_memory_chunks WHERE chunk_kind = 'text' AND title_embedded = FALSE",
+        );
+        return Number(result.rows[0].count);
+    }
+
+    /**
+     * Re-embed those chunks with their titles. Each chunk commits on its own,
+     * so an interrupted run resumes where it stopped. Safe while serving: an
+     * edited memory gets new chunk ids, which these updates cannot touch.
+     */
+    async embedTitles(onProgress?: (completed: number, total: number) => void): Promise<void> {
+        if (!this.embedding) throw new Error('Re-embedding requires a configured server embedding provider.');
+        const total = await this.countUntitledChunks();
+        let completed = 0;
+        onProgress?.(completed, total);
+        for (;;) {
+            const { rows } = await this.pool.query<{ id: string; content: string; title: string }>(
+                `SELECT c.id, c.content, d.title
+                 FROM gemdex_memory_chunks c
+                 JOIN gemdex_memory_documents d ON d.id = c.memory_id
+                 WHERE c.chunk_kind = 'text' AND c.title_embedded = FALSE
+                 ORDER BY c.id
+                 LIMIT ${TITLE_EMBED_BATCH}`,
+            );
+            if (rows.length === 0) return;
+            const vectors = await this.embedding.embedDocuments(rows.map(({ title, content }) => ({ title, text: content })));
+            for (const [index, row] of rows.entries()) {
+                await this.pool.query(
+                    'UPDATE gemdex_memory_chunks SET embedding_vector = $2, title_embedded = TRUE WHERE id = $1',
+                    [row.id, vectorLiteral(vectors[index].vector)],
+                );
+            }
+            completed += rows.length;
+            onProgress?.(completed, Math.max(total, completed));
+        }
+    }
+
     private async writeMemory(
         id: string,
         content: string,
@@ -577,7 +631,7 @@ export class PostgresMemoryBackend implements MemoryBackend {
             chunks = [title];
         }
         const textEmbeddings = this.embedding && chunks.length > 0
-            ? await this.embedding.embedBatch(chunks)
+            ? await this.embedding.embedDocuments(chunks.map((chunk) => ({ title, text: chunk })))
             : [];
         const attachmentEmbeddings = this.embedding && embeddablePrepared.length > 0
             ? await this.embedding.embedContentBatch(embeddablePrepared.map((attachment) => ({
@@ -620,14 +674,15 @@ export class PostgresMemoryBackend implements MemoryBackend {
                 await client.query(
                     `INSERT INTO gemdex_memory_chunks
                         (id, memory_id, chunk_index, chunk_kind, content, start_offset, end_offset,
-                         embedding_vector, created_at, updated_at)
-                     VALUES ($1, $2, $3, 'text', $4, NULL, NULL, $5, $6, $7)`,
+                         embedding_vector, title_embedded, created_at, updated_at)
+                     VALUES ($1, $2, $3, 'text', $4, NULL, NULL, $5, $6, $7, $8)`,
                     [
                         randomUUID(),
                         id,
                         i,
                         chunks[i],
                         textEmbeddings[i] ? vectorLiteral(textEmbeddings[i].vector) : null,
+                        textEmbeddings[i] !== undefined,
                         toDate(createdAt),
                         toDate(updatedAt),
                     ],

@@ -109,13 +109,19 @@ treats both identically. Layout (see `postgres-migrations.ts`):
 
 Recall mirrors core's hybrid retrieval: dense (`embedding_vector <=>` cosine) +
 full-text (`to_tsvector`/`plainto_tsquery`) branches fused with **RRF**
-(`fuseRanks`), scored up to the parent, then the **full parent memory** is
+(`fuseRanks`), scored up to the parent, raised by core's `scoreTitleMatches` for
+text queries, then the **full parent memory** is
 returned (small-to-big). Constructor seam — `pool`, `embedding`, and
 `usePgVectorQueries` are all injectable. `usePgVectorQueries` defaults `true`;
 when `false` the backend falls back to in-process cosine + lexical scoring
 because `pg-mem` (tests) **cannot parse pgvector's `<=>` operator**. `IN (...)`
 clauses use expanded scalar placeholders rather than `= ANY($1)` for the same
 pg-mem-compatibility reason.
+
+Text chunks are embedded with their memory title (`embedDocuments`), queries with
+`embedQuery`. `title_embedded` marks those chunks. `gemdex-server reembed`
+(`embedTitles`) upgrades older ones; it is explicit because it calls the Gemini
+API, and startup only logs how many remain.
 
 ## Migrations (`postgres-migrations.ts`, `migrateDatabase`)
 

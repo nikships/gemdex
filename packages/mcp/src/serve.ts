@@ -4,6 +4,7 @@ import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+    drainMemoryWrites,
     checkClaudeCode,
     ClaudeCodeReadiness,
     ClaudeCodeRunner,
@@ -925,9 +926,10 @@ export async function runServe(args: string[]): Promise<void> {
     const shutdown = () => {
         console.error('[serve] shutting down sidecar...');
         ctx.autoIngest?.stop();
-        server.close(() => process.exit(0));
+        const exit = () => void drainMemoryWrites().finally(() => process.exit(0));
+        server.close(exit);
         // Force-exit if close hangs on keep-alive sockets.
-        setTimeout(() => process.exit(0), 1000).unref();
+        setTimeout(exit, 1000).unref();
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);

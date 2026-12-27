@@ -12,4 +12,4 @@ export {
 } from './types';
 
 // Implementation class exports
-export { LanceDBVectorDatabase, LanceDBConfig } from './lancedb-vectordb';
+export { LanceDBVectorDatabase, LanceDBConfig, drainMemoryWrites, throwIfShuttingDown } from './lancedb-vectordb';

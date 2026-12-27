@@ -18,7 +18,7 @@ import {
     ListToolsRequestSchema,
     CallToolRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
-import { MemoryBackend, MemoryStatsStore } from "gemdex-core";
+import { drainMemoryWrites, MemoryBackend, MemoryStatsStore } from "gemdex-core";
 
 import { createConfig, logConfigurationSummary, showHelpMessage, GemdexConfig } from "./config.js";
 import { createMemoryBackend } from "./memory.js";
@@ -405,15 +405,13 @@ async function main() {
     await server.start();
 }
 
-process.on('SIGINT', () => {
-    console.error("Received SIGINT, shutting down gracefully...");
-    process.exit(0);
-});
-
-process.on('SIGTERM', () => {
-    console.error("Received SIGTERM, shutting down gracefully...");
-    process.exit(0);
-});
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    // Once: a second signal ends the process even if a write is stuck.
+    process.once(signal, () => {
+        console.error(`Received ${signal}, shutting down gracefully...`);
+        void drainMemoryWrites().finally(() => process.exit(0));
+    });
+}
 
 main().catch((error) => {
     console.error("Fatal error:", error);

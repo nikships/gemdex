@@ -29,7 +29,7 @@ function parent(id: string, vectors: number[][], updatedAt = 1_000): ParentVecto
 
 describe('findCandidateClusters', () => {
     it('defaults to the threshold calibrated for EmbeddingGemma 2', () => {
-        expect(DEFAULT_HYGIENE_THRESHOLD).toBe(0.93);
+        expect(DEFAULT_HYGIENE_THRESHOLD).toBe(0.935);
     });
 
     it('clusters obvious duplicates together and leaves unrelated parents out', () => {

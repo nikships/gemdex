@@ -104,7 +104,7 @@ test('migrations create a clean database from scratch and record bookkeeping', a
         const migrations = await pool.query<{ version: string }>(
             'SELECT version FROM gemdex_schema_migrations ORDER BY version',
         );
-        assert.deepEqual(migrations.rows.map((row) => row.version), ['001', '002', '003']);
+        assert.deepEqual(migrations.rows.map((row) => row.version), ['001', '002', '003', '004']);
     } finally {
         await pool.end();
     }
@@ -226,6 +226,35 @@ test('schema stores chunks separately while recall returns full parent memories'
         assert.equal(results.length, 1);
         assert.equal(results[0].id, memory.id);
         assert.equal(results[0].content, longContent);
+    } finally {
+        await backend.close();
+    }
+});
+
+test('recall ranks a memory first by its title when the body never names the subject', async () => {
+    await withMigratedBackend(async (backend) => {
+        await backend.save({ title: 'Rotation notes', content: 'github pat rotation' });
+        const pat = await backend.save({ title: 'GITHUB PAT - EVERY PERMISSION ENABLED', content: 'ghp_exampleTokenValue' });
+        const results = await backend.recall('github pat', 5);
+        assert.equal(results[0].id, pat.id);
+        assert.equal(results[0].content, 'ghp_exampleTokenValue');
+    });
+});
+
+test('embedTitles re-embeds chunks stored before titles were part of the vector', async () => {
+    const pool = createPool();
+    await migrateDatabase(pool);
+    const backend = new PostgresMemoryBackend({ pool, embedding: new FakeEmbedding(), usePgVectorQueries: false });
+    try {
+        await backend.save({ title: 'Alpha credentials', content: 'opaque-value' });
+        assert.equal(await backend.countUntitledChunks(), 0);
+        await pool.query("UPDATE gemdex_memory_chunks SET embedding_vector = '[0,0,0,1]', title_embedded = FALSE");
+        const progress: number[][] = [];
+        await backend.embedTitles((completed, total) => progress.push([completed, total]));
+        assert.deepEqual(progress, [[0, 1], [1, 1]]);
+        assert.equal(await backend.countUntitledChunks(), 0);
+        const { rows } = await pool.query('SELECT embedding_vector FROM gemdex_memory_chunks');
+        assert.equal(rows[0].embedding_vector, '[1,0,0,0]');
     } finally {
         await backend.close();
     }

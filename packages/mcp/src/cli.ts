@@ -245,7 +245,7 @@ export async function runCli(args: string[], dependencies: CliDependencies = {})
             io.stdout(`Local model: ${model.status} (${model.model})\n`);
             if ((model.legacyMemories ?? 0) > 0) {
                 io.stdout(`Memories awaiting index migration: ${model.legacyMemories} — run npx gemdex-mcp migrate\n`);
-                if (model.requiresReembedding === false) io.stdout('Text search works; missing media search entries will be rebuilt from your saved attachments.\n');
+                if (model.requiresReembedding === false) io.stdout('Search works now. The update adds memory titles to search by meaning and restores any missing media entries.\n');
             }
             const service = openRouterService(store, dependencies);
             if (service.provider() === 'openrouter') {

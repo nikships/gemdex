@@ -58,6 +58,11 @@ export class GeminiEmbedding extends Embedding {
         return vector;
     }
 
+    /** Embedding 2 pairs this query prefix with the titled document format; 001 takes plain text. */
+    async embedQuery(text: string): Promise<EmbeddingVector> {
+        return this.embed(this.config.model === 'gemini-embedding-2' ? `task: search result | query: ${text}` : text);
+    }
+
     async embedBatch(texts: string[]): Promise<EmbeddingVector[]> {
         return this.embedContentBatch(texts);
     }

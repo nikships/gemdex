@@ -42,6 +42,8 @@
   LanceDB mutations lock before snapshots. Tables and blobs have no shared
   crash-atomic transaction; rollback attempts are not a transaction guarantee.
   Stop writers before manually removing a stale lock.
+  Writers wait up to 3s for the lock. Call `drainMemoryWrites` before `process.exit()`,
+  or an active write leaves the lock behind.
 - Embed before deleting existing rows/blobs. Reject empty input before any
   destructive overwrite. Preserve this ordering on save/update/import.
 - Full parent metadata is duplicated in every row. Rewrite all parent rows
@@ -66,17 +68,27 @@
 
 - Local `MemoryStore.recall` takes a text query and/or query media. Text is
   hybrid dense + BM25; each query file is a dense branch embedded with the query
-  prompt. Several branches fuse by RRF with `k=100` (`RECALL_RRF_K`, also the
-  hybrid text RRF); vector DB fallback is `DEFAULT_RRF_K=60`. Do not change one
-  assuming it controls the other. `HYBRID_MODE=false` selects dense-only.
+  prompt. All recall fusion, server included, is RRF with `RECALL_RRF_K` (5, in
+  `utils/ranking.ts`). Local BM25 hits are weighted by the share of query words
+  they contain. Both were tuned on real queries; re-measure paraphrased and
+  exact-identifier queries before changing them. `DEFAULT_RRF_K` (60) is only the
+  vector DB fallback when no `k` is passed. `HYBRID_MODE=false` selects dense-only.
   Blob-only file types cannot be query media.
+- Text chunks are embedded through `Embedding.embedDocuments` with the memory title
+  (`title: {title} | text: {chunk}`). `fileExtension` is `titled` on those rows; other
+  text rows count in `migrationStatus` without blocking recall or hygiene, and
+  `migrateLegacy` re-embeds them outside the write lock, then commits unchanged rows per batch. Media rows carry no title.
+- BM25 text omits titles. `memory/title-match.ts` scores them at
+  query time from parent metadata (server: the documents table) and adds that to
+  the RRF score, so a body that never names its subject is still found. The best
+  full title match outranks any body-only hit. `HYBRID_MODE=false` skips it.
 - The FTS index is lazy because LanceDB cannot train it on an empty table;
   FTS failure can degrade to dense-only.
 - DataFusion lowercases unquoted identifiers. Preserve backtick quoting of
   camelCase columns and the `==` to `=` translation without corrupting string
   literals or other comparison operators.
 - Save-time similarity reuses embedded vectors and centroid math from
-  `utils/centroid.ts`, default threshold 0.93 (calibrated for EmbeddingGemma 2). It is advisory and failure
+  `utils/centroid.ts`, default threshold 0.935 (calibrated for EmbeddingGemma 2). It is advisory and failure
   must not fail a save. `GEMDEX_SIMILAR_ON_SAVE=false` disables it;
   `GEMDEX_SIMILAR_THRESHOLD` must be in `(0,1]`.
 - Server multimodal retrieval lives in `packages/server/src/postgres.ts`;

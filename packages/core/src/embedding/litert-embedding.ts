@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Embedding, EmbeddingContent, EmbeddingVector } from './base-embedding';
+import { documentTitle, Embedding, EmbeddingContent, EmbeddingDocument, EmbeddingVector } from './base-embedding';
 import { assertLiteRtPlatform, getLiteRtStatus, liteRtPython, liteRtWorkerArgs } from './litert-install';
 import { LITERT_DIMENSION, LiteRtEmbeddingKind, LiteRtInput, LiteRtProcess } from './litert-process';
 
@@ -29,6 +29,9 @@ export class LiteRtEmbedding extends Embedding {
     async detectDimension(): Promise<number> { await this.embed('dimension check'); return LITERT_DIMENSION; }
     async embed(text: string): Promise<EmbeddingVector> { return (await this.embedBatch([text]))[0]; }
     async embedBatch(texts: string[]): Promise<EmbeddingVector[]> { return this.run(texts.map(text => ({ text })), 'document'); }
+    async embedDocuments(documents: EmbeddingDocument[]): Promise<EmbeddingVector[]> {
+        return this.run(documents.map(({ title, text }) => ({ text, title: documentTitle(title) })), 'document');
+    }
     async embedQuery(text: string): Promise<EmbeddingVector> { return (await this.run([{ text }], 'query'))[0]; }
     async embedContentBatch(contents: EmbeddingContent[]): Promise<EmbeddingVector[]> { return this.runContents(contents, 'document'); }
     async embedQueryContentBatch(contents: EmbeddingContent[]): Promise<EmbeddingVector[]> { return this.runContents(contents, 'query'); }

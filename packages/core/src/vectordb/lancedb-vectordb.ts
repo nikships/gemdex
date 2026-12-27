@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as fs from 'fs';
 import * as lancedb from '@lancedb/lancedb';
 import { Schema, Field, Float32, FixedSizeList, Utf8, Int32 } from 'apache-arrow';
+import { queryTerms, words } from '../utils/ranking';
 import {
     VectorDocument,
     SearchOptions,
@@ -26,6 +27,26 @@ const DEFAULT_RRF_K = 60;
 
 /** Tail of the in-process writer queue per lock path (shared across instances on one store). */
 const processWriteQueues = new Map<string, Promise<void>>();
+/** Resolves when each write that holds a lock has released it. */
+const activeWrites = new Set<Promise<void>>();
+/** Long enough to outlast an ordinary save or migration commit in another process. */
+const LOCK_WAIT_MS = 3000;
+let shuttingDown = false;
+
+/** Long writes call this between steps, before they change stored rows. */
+export function throwIfShuttingDown(): void {
+    if (shuttingDown) throw new Error('Gemdex is shutting down');
+}
+
+/**
+ * Call before process.exit(), which skips the async cleanup that releases the
+ * write lock and would leave every later writer locked out. Refuses new writes
+ * and waits for the active one to reach its next {@link throwIfShuttingDown} or finish.
+ */
+export async function drainMemoryWrites(): Promise<void> {
+    shuttingDown = true;
+    await Promise.all(activeWrites);
+}
 
 // LanceDB's SQL parser (DataFusion) lowercases unquoted identifiers, so a
 // filter like `relativePath == 'x'` fails with "No field named relativepath".
@@ -95,20 +116,28 @@ export class LanceDBVectorDatabase implements VectorDatabase {
 
     private async withDirectoryLock<T>(lock: string, operation: () => Promise<T>, readOnlyBackup: boolean): Promise<T> {
         // The sidecar's SIGTERM handler calls process.exit(); async finally blocks
-        // won't run. A backup has no partial writes to protect. Acquire and arm
-        // its exit cleanup in one JS turn, and disarm before the next owner.
+        // won't run. A backup has no partial writes to protect, so it is released on
+        // exit; a write is drained instead. Acquire and register either in one JS
+        // turn, and disarm before the next owner.
         const releaseBackup = () => fs.rmdirSync(lock);
-        try {
-            if (readOnlyBackup) {
+        let markReleased = () => {};
+        const released = new Promise<void>(resolve => { markReleased = resolve; });
+        const deadline = Date.now() + LOCK_WAIT_MS;
+        for (;;) {
+            throwIfShuttingDown();
+            try {
                 fs.mkdirSync(lock);
-                process.once('exit', releaseBackup);
-            } else {
-                await fs.promises.mkdir(lock);
+                if (readOnlyBackup) process.once('exit', releaseBackup);
+                else activeWrites.add(released);
+                break;
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+                if (Date.now() >= deadline) {
+                    throw new Error(`Memory store is busy with another write or migration. Retry after it finishes. ` +
+                        `If a writer crashed, stop all Gemdex processes before removing ${lock}.`);
+                }
             }
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-            throw new Error(`Memory store is busy with another write or migration. Retry after it finishes. ` +
-                `If a writer crashed, stop all Gemdex processes before removing ${lock}.`);
+            await new Promise(resolve => setTimeout(resolve, 50));
         }
         // Never steal an aged lock: model downloads/embedding can take arbitrarily
         // long. A crash requires explicit recovery rather than risking two writers.
@@ -120,6 +149,8 @@ export class LanceDBVectorDatabase implements VectorDatabase {
                 releaseBackup();
             } else {
                 await fs.promises.rmdir(lock);
+                activeWrites.delete(released);
+                markReleased();
             }
         }
     }
@@ -361,13 +392,13 @@ export class LanceDBVectorDatabase implements VectorDatabase {
             });
         });
 
-        // Reciprocal Rank Fusion: score(id) = sum over rankings: 1 / (k + rank)
+        // Reciprocal Rank Fusion: score(id) = sum over rankings: weight / (k + rank)
         const fused = new Map<string, { row: StoredRow; score: number }>();
-        const addRanked = (rows: StoredRow[]) => {
+        const addRanked = (rows: StoredRow[], weight: (row: StoredRow) => number = () => 1) => {
             rows.forEach((row, idx) => {
                 const id = row.id;
                 if (!id) return;
-                const contribution = 1 / (rrfK + idx + 1);
+                const contribution = weight(row) / (rrfK + idx + 1);
                 const prior = fused.get(id);
                 if (prior) {
                     prior.score += contribution;
@@ -377,7 +408,14 @@ export class LanceDBVectorDatabase implements VectorDatabase {
             });
         };
         addRanked(denseRows);
-        addRanked(ftsRows);
+        // BM25 matches any query word, so its best hit may share only a common one.
+        // Trust each hit by the share of query words it contains; stemmed matches
+        // are not literal, so a hit always counts for at least one.
+        const terms = queryTerms(typeof sparseReq?.data === 'string' ? sparseReq.data : '');
+        addRanked(ftsRows, (row) => {
+            const present = new Set(words(row.content));
+            return Math.max(1, terms.filter(term => present.has(term)).length) / Math.max(1, terms.length);
+        });
 
         const sorted = Array.from(fused.values())
             .sort((a, b) => b.score - a.score)

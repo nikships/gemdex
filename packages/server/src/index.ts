@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { createBlobStore } from './blob-store.js';
 import { loadServerConfig, type ServerConfig } from './config.js';
-import { createPostgresPool, migrateDatabase } from './postgres.js';
+import { createServerEmbedding } from './embedding.js';
+import { createPostgresPool, migrateDatabase, PostgresMemoryBackend } from './postgres.js';
 import { startServer } from './server.js';
 
 function printUsage(): void {
@@ -11,6 +12,8 @@ gemdex-server — self-hostable Gemdex memory backend
 Usage:
   gemdex-server [options]
   gemdex-server migrate [options]
+  gemdex-server reembed [options]   Re-embed older memories with their titles
+                                    (calls the Gemini API; resumable)
 
 Options:
   -H, --host <host>   Bind address (default: 127.0.0.1). Use 0.0.0.0 for
@@ -88,17 +91,24 @@ try {
 }
 
 async function main(): Promise<void> {
-    if (command !== 'serve' && command !== 'migrate') {
+    if (command !== 'serve' && command !== 'migrate' && command !== 'reembed') {
         throw new Error(`Unknown command '${command}'. Use --help for usage.`);
     }
 
-    if (command === 'migrate') {
+    if (command === 'migrate' || command === 'reembed') {
         if (!config.databaseUrl) {
             throw new Error('A Postgres connection string is required. Set GEMDEX_SERVER_DATABASE_URL, DATABASE_URL, or --database-url.');
         }
         const pool = createPostgresPool(config.databaseUrl);
         try {
             await migrateDatabase(pool);
+            if (command === 'reembed') {
+                const backend = new PostgresMemoryBackend({ pool, embedding: createServerEmbedding(config) });
+                await backend.embedTitles((completed, total) => {
+                    process.stderr.write(`[gemdex-server] Re-embedded ${completed}/${total} chunks\n`);
+                });
+                return;
+            }
         } finally {
             await pool.end();
         }
