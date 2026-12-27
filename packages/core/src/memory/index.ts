@@ -1,5 +1,6 @@
 export * from './types';
 export * from './chunker';
+export * from './title-match';
 export * from './content-edits';
 export * from './blob-store';
 export * from './attachment-validator';

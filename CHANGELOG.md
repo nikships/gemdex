@@ -74,6 +74,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - **Attachments over HTTP MCP are inline base64 only.** A local file `path` is rejected explicitly, because over HTTP it would resolve on the *host's* filesystem — either failing or silently reading an unrelated file. The stdio tools still accept paths, since they run on your machine.
 - **Upgrading an existing BYOI stack** (including one deployed before `deploy/` existed): see [Migrating an existing BYOI stack](docs/SELF_HOST_DEPLOY.md#migrating-an-existing-byoi-stack). Migrations run at server startup, so a redeploy is the migration.
 
+### Fixed
+- Search and recall now match memory titles. A memory whose body never mentions its own subject, such as a bare token titled "GitHub PAT", was missing from results; it now ranks first. Existing memories need no migration.
+
 ## [0.3.2] - 2026-06-02
 
 ### Added

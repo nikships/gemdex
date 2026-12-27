@@ -231,6 +231,16 @@ test('schema stores chunks separately while recall returns full parent memories'
     }
 });
 
+test('recall ranks a memory first by its title when the body never names the subject', async () => {
+    await withMigratedBackend(async (backend) => {
+        await backend.save({ title: 'Rotation notes', content: 'github pat rotation' });
+        const pat = await backend.save({ title: 'GITHUB PAT - EVERY PERMISSION ENABLED', content: 'ghp_exampleTokenValue' });
+        const results = await backend.recall('github pat', 5);
+        assert.equal(results[0].id, pat.id);
+        assert.equal(results[0].content, 'ghp_exampleTokenValue');
+    });
+});
+
 test('hybrid recall supports text, media, mixed RRF, and parent dedupe', async () => {
     const pool = createPool();
     await migrateDatabase(pool);

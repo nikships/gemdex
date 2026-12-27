@@ -19,6 +19,7 @@ import {
     MemoryRecallResult,
     MemorySummary,
     SaveMemoryInput,
+    scoreTitleMatches,
     UpdateMemoryInput,
     validateAttachments,
 } from 'gemdex-core';
@@ -369,6 +370,15 @@ export class PostgresMemoryBackend implements MemoryBackend {
                 if (score > (parentScores.get(chunk.memoryId) ?? 0)) {
                     parentScores.set(chunk.memoryId, score);
                 }
+            }
+        }
+        if (trimmed.length > 0) {
+            const documents = await this.pool.query<{ id: string; title: string }>(
+                'SELECT id, title FROM gemdex_memory_documents',
+            );
+            const titles = new Map(documents.rows.map((row) => [row.id, row.title]));
+            for (const [id, score] of scoreTitleMatches(trimmed, titles)) {
+                parentScores.set(id, (parentScores.get(id) ?? 0) + score);
             }
         }
         const rankedParents = Array.from(parentScores.entries())

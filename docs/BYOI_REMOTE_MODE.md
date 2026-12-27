@@ -429,6 +429,8 @@ Remote recall must preserve Gemdex's current ranking semantics.
   parent, recall returns that parent once.
 - **RRF fusion**: dense, BM25/full-text, and per-attachment query branches are
   fused with Reciprocal Rank Fusion or an equivalent scale-free rank fusion.
+- **Title matching**: text queries also score memory titles. A title containing
+  every significant query word outranks any match found only in a body.
 - **Relevance-only ranking**: timestamps are metadata only. Recency, importance,
   write order, and manual boosts are not ranking signals.
 - **One global pool**: all memories in a deployment participate in recall

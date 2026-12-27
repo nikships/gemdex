@@ -109,7 +109,8 @@ treats both identically. Layout (see `postgres-migrations.ts`):
 
 Recall mirrors core's hybrid retrieval: dense (`embedding_vector <=>` cosine) +
 full-text (`to_tsvector`/`plainto_tsquery`) branches fused with **RRF**
-(`fuseRanks`), scored up to the parent, then the **full parent memory** is
+(`fuseRanks`), scored up to the parent, raised by core's `scoreTitleMatches` for
+text queries, then the **full parent memory** is
 returned (small-to-big). Constructor seam — `pool`, `embedding`, and
 `usePgVectorQueries` are all injectable. `usePgVectorQueries` defaults `true`;
 when `false` the backend falls back to in-process cosine + lexical scoring

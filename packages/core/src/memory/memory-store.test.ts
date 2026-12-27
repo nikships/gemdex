@@ -303,6 +303,16 @@ describe('MemoryStore', () => {
         expect((await store.recall('rollout', 5, [])).length).toBe(1);
     });
 
+    it('recall ranks a memory first by its title when the body never names the subject', async () => {
+        const pat = await store.save({ title: 'GITHUB PAT - EVERY PERMISSION ENABLED', content: 'ghp_exampleTokenValue' });
+        for (let i = 0; i < 60; i++) {
+            await store.save({ title: `GitHub workflow ${i}`, content: `github pat rotation notes for github workflow ${i}` });
+        }
+        for (const query of ['github pat', 'where is my GitHub PAT?', 'github pa']) {
+            expect((await store.recall(query, 5))[0].id).toBe(pat.id);
+        }
+    });
+
     it('recall uses embedQuery for the query text', async () => {
         const embedding = new FakeEmbedding();
         const queryStore = new MemoryStore({

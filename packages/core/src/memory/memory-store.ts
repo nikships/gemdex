@@ -9,6 +9,7 @@ import {
 import { envManager } from '../utils/env-manager';
 import { DEFAULT_HYGIENE_THRESHOLD, normalizedCentroid, cosine } from '../utils/centroid';
 import { chunkMemory, deriveTitle, ChunkOptions } from './chunker';
+import { scoreTitleMatches } from './title-match';
 import { BlobStore, FileBlobStore } from './blob-store';
 import { JsonlExportOutput, writeJsonlBackup } from './export-jsonl';
 import {
@@ -781,21 +782,67 @@ export class MemoryStore {
         return Array.from(byRow.values()).sort((a, b) => b.score - a.score);
     }
 
-    /** One text branch: hybrid (dense + BM25) when enabled, else dense-only. */
+    /** One text branch: hybrid (dense + BM25 + titles) when enabled, else dense-only. */
     private async searchText(trimmed: string, chunkLimit: number): Promise<HybridSearchResult[]> {
-        const queryEmbedding = await this.embedding.embedQuery(trimmed);
         if (this.getIsHybrid()) {
+            const [queryEmbedding, titleRows] = await Promise.all([
+                this.embedding.embedQuery(trimmed),
+                this.loadTitleRows(),
+            ]);
             const requests: HybridSearchRequest[] = [
                 { data: queryEmbedding.vector, anns_field: 'vector', param: {}, limit: chunkLimit },
                 { data: trimmed, anns_field: 'sparse_vector', param: {}, limit: chunkLimit },
             ];
-            return this.db.hybridSearch(this.collectionName, requests, {
+            const hits = await this.db.hybridSearch(this.collectionName, requests, {
                 rerank: { strategy: 'rrf', params: { k: RECALL_RRF_K } },
                 limit: chunkLimit,
             });
+            return MemoryStore.addTitleMatches(trimmed, hits, titleRows).slice(0, chunkLimit);
         }
+        const queryEmbedding = await this.embedding.embedQuery(trimmed);
         const dense = await this.db.search(this.collectionName, queryEmbedding.vector, { topK: chunkLimit });
         return dense.map((r) => ({ document: r.document, score: r.score }));
+    }
+
+    /** One row per parent, carrying the shared metadata that holds its title. */
+    private async loadTitleRows(): Promise<Map<string, VectorDocument>> {
+        const rows = await this.db.query(this.collectionName, '', ['id', 'relativePath', 'metadata']);
+        const byParent = new Map<string, VectorDocument>();
+        for (const row of rows) {
+            const parentId = row.relativePath as string;
+            if (!parentId || byParent.has(parentId)) continue;
+            byParent.set(parentId, {
+                id: row.id as string,
+                vector: [],
+                content: '',
+                relativePath: parentId,
+                startLine: 0,
+                endLine: 0,
+                fileExtension: '',
+                metadata: this.parseMetadata(row.metadata),
+            });
+        }
+        return byParent;
+    }
+
+    /** Raise each title match's best row, adding a row for parents the body search missed. */
+    private static addTitleMatches(
+        query: string,
+        hits: HybridSearchResult[],
+        titleRows: Map<string, VectorDocument>,
+    ): HybridSearchResult[] {
+        const titles = new Map(Array.from(titleRows, ([id, row]) => [id, String(row.metadata.title ?? '')]));
+        const remaining = scoreTitleMatches(query, titles);
+        // Hits arrive best first, so the first row seen per parent is its best.
+        const ranked = hits.map((hit) => {
+            const parentId = hit.document.relativePath;
+            const titleScore = remaining.get(parentId);
+            if (titleScore === undefined) return hit;
+            remaining.delete(parentId);
+            return { ...hit, score: hit.score + titleScore };
+        });
+        for (const [parentId, score] of remaining) ranked.push({ document: titleRows.get(parentId)!, score });
+        return ranked.sort((a, b) => b.score - a.score);
     }
 
     private async migrationParents(): Promise<{ parents: Set<string>; requiresReembedding: boolean }> {

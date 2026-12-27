@@ -70,6 +70,10 @@
   hybrid text RRF); vector DB fallback is `DEFAULT_RRF_K=60`. Do not change one
   assuming it controls the other. `HYBRID_MODE=false` selects dense-only.
   Blob-only file types cannot be query media.
+- Titles are not in chunk text or vectors. `memory/title-match.ts` scores them at
+  query time from parent metadata (server: the documents table) and adds that to
+  the RRF score, so a body that never names its subject is still found. A full
+  title match outranks any body-only hit. `HYBRID_MODE=false` skips it.
 - The FTS index is lazy because LanceDB cannot train it on an empty table;
   FTS failure can degrade to dense-only.
 - DataFusion lowercases unquoted identifiers. Preserve backtick quoting of
